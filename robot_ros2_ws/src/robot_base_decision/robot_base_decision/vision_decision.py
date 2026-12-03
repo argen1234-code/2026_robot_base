@@ -50,6 +50,8 @@ class PersonApproach(Node):
     def __init__(self, args):
         super().__init__('person_approach')
         self.args = args
+        self.managed = getattr(args, 'managed', False)
+        self.coordinator = self.create_client(SetTask, '/decision/set_task')
         self.cfg = json.loads(Path(args.config).read_text())
         self.execute = args.execute
         self.trial = getattr(args, 'trial', False)
@@ -203,7 +205,7 @@ class PersonApproach(Node):
             response.success = False
             response.message = 'An approach task is already active'
         else:
-            self.commands.put(('start', self.follow))
+            self.commands.put(('request_start', self.follow))
             response.success = True
             response.message = ('Will follow once a fresh stable target and path are available'
                                 if self.follow else
@@ -212,8 +214,27 @@ class PersonApproach(Node):
 
     def stop_service(self, request, response):
         self.cancel('stopped')
+        if self.managed:
+            self.dispatch_coordinator('stop')
         response.success, response.message = True, 'Person approach stopped'
         return response
+
+    def dispatch_coordinator(self, task):
+        if not self.coordinator.service_is_ready():
+            self.state('task_controller_unavailable')
+            return
+        request = SetTask.Request()
+        request.task, request.params_json = task, '{}'
+        request.execute, request.preview = self.execute, not self.execute
+        future = self.coordinator.call_async(request)
+        def done(future):
+            try:
+                response = future.result()
+                if not response.success:
+                    self.state('task_rejected')
+            except Exception:
+                self.state('task_controller_unavailable')
+        future.add_done_callback(done)
 
     def on_decision_task(self, request, response):
         """Top-level coordinator entry for the vision decision layer."""
@@ -472,6 +493,15 @@ class PersonApproach(Node):
                 command, follow = command
             else:
                 follow = self.follow
+            if command == 'request_start':
+                if self.managed:
+                    self.dispatch_coordinator('follow' if follow else 'vision-approach')
+                    continue
+                command = 'start'
+            elif command == 'request_stop':
+                if self.managed:
+                    self.dispatch_coordinator('stop')
+                command = 'stop'
             if command == 'stop':
                 self.cancel('stopped')
             elif command == 'start' and self.trial:
@@ -1006,13 +1036,13 @@ class PersonApproach(Node):
                     self.reply(b'JSON required', 'text/plain', 415)
                     return
                 if self.path == '/stop':
-                    node.commands.put('stop')
+                    node.commands.put('request_stop')
                     self.reply(b'{"accepted":true}', 'application/json')
                 elif self.path == '/start' and node.execute:
-                    node.commands.put(('start', False))
+                    node.commands.put(('request_start', False))
                     self.reply(b'{"accepted":true,"follow":false}', 'application/json')
                 elif self.path == '/follow' and node.execute:
-                    node.commands.put(('start', True))
+                    node.commands.put(('request_start', True))
                     self.reply(b'{"accepted":true,"follow":true}', 'application/json')
                 else:
                     self.reply(b'{"accepted":false,"reason":"preview_only"}', 'application/json', 409)
@@ -1027,6 +1057,7 @@ def main():
         Path(os.environ.get('PERSON_APPROACH_ROOT', '/home/pi/2026_robot_base')) /
         'config/person_approach.json'))
     parser.add_argument('--execute', action='store_true')
+    parser.add_argument('--managed', action='store_true', help='route web/service tasks through coordinator')
     parser.add_argument('--trial', action='store_true',
                         help='Bounded hardware trial; requires person_trial_chassis.py gate')
     parser.add_argument('--auto', action='store_true',

@@ -50,6 +50,7 @@ class NavDecision(Node):
         self.task = 'none'
         self.request_id = ''
         self.action_handle = None
+        self.epoch = 0
         self.manual_until = 0.0
 
         self.create_service(SetTask, '/decision/nav_task', self.on_task)
@@ -78,6 +79,7 @@ class NavDecision(Node):
         self.status_pub.publish(msg)
 
     def cancel(self, reason):
+        self.epoch += 1
         self.task = 'none'
         self.set_state('cancelled' if reason != 'manual_override' else reason,
                        reason)
@@ -149,6 +151,9 @@ class NavDecision(Node):
             return response
         try:
             params = json.loads(request.params_json or '{}')
+            if not request.execute or request.preview:
+                response.success, response.message = True, 'navigation preview; no motion'
+                return response
             if task == 'move_relative':
                 goal = self.move_relative_goal(params)
             elif task == 'approach_pose':
@@ -168,6 +173,7 @@ class NavDecision(Node):
             response.success = False
             response.message = f'invalid task: {exc}'
             return response
+        self.epoch += 1
         self.task, self.request_id = task, request.request_id if hasattr(
             request, 'request_id') else ''
         response.success = True
@@ -177,6 +183,7 @@ class NavDecision(Node):
         return response
 
     def sanitize_and_send(self, goal, task):
+        epoch = self.epoch
         if not self.sanitizer.service_is_ready():
             self.set_state('failed', 'goal_sanitizer service unavailable')
             return
@@ -185,6 +192,8 @@ class NavDecision(Node):
         future = self.sanitizer.call_async(req)
 
         def done(fut):
+            if epoch != self.epoch:
+                return
             try:
                 res = fut.result()
             except Exception as exc:  # noqa: BLE001
@@ -204,9 +213,10 @@ class NavDecision(Node):
         request.pose = goal
         self.set_state('navigating', task)
         future = self.nav_client.send_goal_async(request)
-        future.add_done_callback(self.on_goal_response)
+        epoch = self.epoch
+        future.add_done_callback(lambda future: self.on_goal_response(future, epoch))
 
-    def on_goal_response(self, future):
+    def on_goal_response(self, future, epoch):
         try:
             handle = future.result()
         except Exception as exc:  # noqa: BLE001
@@ -215,10 +225,15 @@ class NavDecision(Node):
         if not handle.accepted:
             self.set_state('failed', 'goal rejected by Nav2')
             return
+        if epoch != self.epoch:
+            handle.cancel_goal_async()
+            return
         self.action_handle = handle
-        handle.get_result_async().add_done_callback(self.on_result)
+        handle.get_result_async().add_done_callback(lambda future: self.on_result(future, epoch))
 
-    def on_result(self, future):
+    def on_result(self, future, epoch):
+        if epoch != self.epoch:
+            return
         try:
             status = future.result().status
         except Exception as exc:  # noqa: BLE001

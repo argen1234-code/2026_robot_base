@@ -18,6 +18,8 @@ setup(
             'config/yahboom.yaml',
         ]),
         # 只安装静态资源；运行产物（tts_output、截图、视频）不入 install
+        (os.path.join('share', package_name, 'resources_file', 'mode_announcements'),
+            glob('resources_file/mode_announcements/*.wav')),
         (os.path.join('share', package_name, 'resources_file'), [
             'resources_file/usb_test.jpg',
         ]),

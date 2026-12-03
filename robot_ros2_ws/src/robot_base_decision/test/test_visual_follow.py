@@ -134,7 +134,7 @@ class VisualFollowTest(unittest.TestCase):
         self.assertGreater(self.step(detection(depth=.3))['linear_mps'], 0)
 
     def test_single_approach_stops_at_outer_deadband_and_latches(self):
-        self.controller = VisualFollower({'target_distance_m': .05})
+        self.controller = VisualFollower({'target_distance_m': .05, 'approach_deadband_m': .02})
         self.controller.start()
         self.assertGreater(self.step(detection(depth=.071))['linear_mps'], 0)
         reached = self.step(detection(depth=.07, center=350))
@@ -146,6 +146,24 @@ class VisualFollowTest(unittest.TestCase):
             self.assertTrue(result['arrived_latched'])
             self.assertEqual(result['distance_m'], .07)
             self.assertEqual((result['linear_mps'], result['angular_rps']), (0., 0.))
+
+    def test_default_two_centimeter_stop_in_both_modes_and_single_arrival_latches(self):
+        for follow in (False, True):
+            with self.subTest(follow=follow):
+                self.controller = VisualFollower()
+                self.controller.start(follow=follow)
+                approaching = self.step(detection(depth=.021))
+                self.assertEqual(approaching['stop_distance_m'], .02)
+                self.assertGreater(approaching['linear_mps'], 0)
+                reached = self.step(detection(depth=.02, center=350))
+                self.assertEqual(reached['linear_mps'], 0)
+                self.assertEqual(reached['state'], 'holding_distance' if follow else 'arrived')
+                if not follow:
+                    self.assertEqual(reached['angular_rps'], 0)
+                    result = self.step(detection(depth=.4, center=350))
+                    self.assertFalse(result['active'])
+                    self.assertTrue(result['arrived_latched'])
+                    self.assertEqual((result['linear_mps'], result['angular_rps']), (0., 0.))
 
     def test_follow_does_not_use_single_approach_deadband(self):
         self.controller = VisualFollower({'target_distance_m': .05})

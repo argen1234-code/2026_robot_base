@@ -72,10 +72,9 @@ def generate_launch_description():
                 ),
             ],
         ),
-        # Preview vision node: no --execute, never moves.
-        ExecuteProcess(
+        GroupAction(condition=IfCondition(start_vision), actions=[ExecuteProcess(
             cmd=['ros2', 'run', 'robot_base_decision', 'vision_decision',
-                 '--config', config, '--http-port', http_port],
+                 '--config', config, '--http-port', http_port, '--managed'],
             output='screen',
             condition=UnlessCondition(execute),
         ),
@@ -84,8 +83,8 @@ def generate_launch_description():
         ExecuteProcess(
             cmd=['ros2', 'run', 'robot_base_decision', 'vision_decision',
                  '--config', config, '--execute', '--follow',
-                 '--http-port', http_port],
+                 '--http-port', http_port, '--managed'],
             output='screen',
             condition=IfCondition(execute),
-        ),
+        )]),
     ])

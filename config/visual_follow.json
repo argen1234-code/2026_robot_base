@@ -1,6 +1,6 @@
 {
-  "target_distance_m": 0.05,
-  "approach_deadband_m": 0.02,
+  "target_distance_m": 0.02,
+  "approach_deadband_m": 0.0,
   "resume_margin_m": 0.05,
   "max_linear_mps": 0.24,
   "invalid_depth_speed_mps": 0.07,

@@ -19,8 +19,10 @@ void AppBluetooth_Init(void);
 void AppBluetooth_Service(uint32_t now);
 void AppBluetooth_Cancel(void);
 uint32_t AppBluetooth_OwnsMotors(void);
-/* Bluetooth priority over the ROS/USB bridge. True while Bluetooth owns the
- * motors or a manual STOP/DISARM/timeout/fault hold is latched. The hold is
- * cleared only by an explicit RELEASE frame. */
+/* Block USB during manual control and while the host is cancelling old work.
+ * After release/timeout, a fresh task acknowledges the handoff automatically. */
 uint32_t AppBluetooth_BlocksUsb(void);
+uint32_t AppBluetooth_HandoffEpoch(void);
+uint32_t AppBluetooth_ManualActive(void);
+uint32_t AppBluetooth_AcknowledgeHandoff(void);
 #endif

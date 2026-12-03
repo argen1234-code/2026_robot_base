@@ -8,6 +8,13 @@ import wave
 import threading
 import webrtcvad
 import queue
+import array
+import json
+import math
+import select
+import sys
+import tempfile
+from utils.voice_capture import UtteranceBuffer, WarmAsrWorker, run_cancellable
 from std_msgs.msg import String,UInt16,Bool
 from utils.mic_serial import kws_mic
 from utils import large_model_interface
@@ -56,6 +63,14 @@ class ASRNode(Node):
         self.declare_parameter('frame_duration_ms', 30)
         # Hard cap for one wake-word utterance; prevents endless recording.
         self.declare_parameter('max_record_seconds', 6.0)
+        self.declare_parameter('silence_duration_ms', 750)
+        self.declare_parameter('pre_roll_ms', 300)
+        # WebRTC VAD needs an energy floor and a sustained onset on this mic,
+        # otherwise room noise opens an utterance and runs to the 6 s cap.
+        self.declare_parameter('min_speech_ms', 120)
+        self.declare_parameter('speech_rms_threshold', 600.0)
+        self.declare_parameter('asr_timeout_s', 10.0)
+        self.declare_parameter('wake_reply_audio', True)
         self.declare_parameter('language', 'en')
         self.declare_parameter('use_oline_asr', False) 
         self.declare_parameter('mic_serial_port', "/dev/ttyUSB1")
@@ -69,6 +84,13 @@ class ASRNode(Node):
         self.frame_duration_ms = self.get_parameter('frame_duration_ms').get_parameter_value().integer_value
         self.max_record_seconds = float(
             self.get_parameter('max_record_seconds').get_parameter_value().double_value)
+        self.silence_duration_ms = int(self.get_parameter('silence_duration_ms').value)
+        self.pre_roll_ms = int(self.get_parameter('pre_roll_ms').value)
+        self.min_speech_ms = int(self.get_parameter('min_speech_ms').value)
+        self.speech_rms_threshold = float(
+            self.get_parameter('speech_rms_threshold').value)
+        self.asr_timeout_s = float(self.get_parameter('asr_timeout_s').value)
+        self.wake_reply_audio = bool(self.get_parameter('wake_reply_audio').value)
         self.language = self.get_parameter('language').get_parameter_value().string_value
         self.use_oline_asr = self.get_parameter('use_oline_asr').get_parameter_value().bool_value
         self.mic_serial_port=self.get_parameter('mic_serial_port').get_parameter_value().string_value
@@ -84,6 +106,8 @@ class ASRNode(Node):
         self.vad.set_mode(self.VAD_MODE)
         self.current_thread = None  # 唤醒处理线程 / Thread for handling wake-up events
         self.stop_event=threading.Event()
+        self.session_lock = threading.Lock()
+        self.capture_lock = threading.Lock()
 
     def main_loop(self):
         while rclpy.ok():
@@ -91,42 +115,65 @@ class ASRNode(Node):
                 self.audio_request_queue.get()
             if not self.audio_request_queue.empty():
                 self.audio_request_queue.get()
-                self.wakeup_pub.publish(Bool(data=True))  # 发布唤醒信号 / Publish wake-up signal
-                self.get_logger().info("I'm here")
-                self._play_prompt(self.first_response)  # 应答用户 / Respond to the user
+                self.start_wakeup()
+            rclpy.spin_once(self, timeout_sec=0.02)
 
-                if self.current_thread and self.current_thread.is_alive():  # 打断上次的唤醒处理线程 / Interrupt the previous wake-up handling thread
-                    self.stop_event.set()
-                    self.current_thread.join()  # 等待当前线程结束 / Wait for the current thread to finish
-                    self.stop_event.clear()  # 清除事件 / Clear the event
-                self.current_thread = threading.Thread(target=self.kws_handler)
-                self.current_thread.daemon = True
-                self.current_thread.start()            
-            rclpy.spin_once(self, timeout_sec=0.1)
-            time.sleep(0.1)
+    def start_wakeup(self):
+        with self.session_lock:
+            self.stop_event.set()
+            self.stop_event = threading.Event()
+            stop_event = self.stop_event
+        self.wakeup_pub.publish(Bool(data=True))
+        self.get_logger().info("I'm here")
+        # The main ROS thread never waits for playback, recording or the cloud.
+        self.current_thread = threading.Thread(
+            target=self.kws_handler, args=(stop_event,), daemon=True)
+        self.current_thread.start()
 
-    def kws_handler(self)->None:
+    def kws_handler(self, stop_event)->None:
         try:
-            self._kws_handler_impl()
+            self._kws_handler_impl(stop_event)
         except Exception as e:
-            self.get_logger().error(f"Voice handling failed: {e}")
+            if not stop_event.is_set():
+                self.get_logger().error(f"Voice handling failed: {e}")
+                self._play_prompt(self.error_response, stop_event)
 
-    def _kws_handler_impl(self)->None:
-        if self.stop_event.is_set():
-            return
-
-        if self.listen_for_speech():
-            asr_text = self.ASR_conversion(self.user_speechdir)  # 进行 ASR 转换 / Perform ASR conversion
-            if asr_text =='error':  # ASR 返回空/失败（短指令如“停”“过来”也允许）
-                self.get_logger().warn("I still don't understand what you mean. Please try again")
-                self._play_prompt(self.error_response)  # 错误响应 / Error response
+    def _kws_handler_impl(self, stop_event)->None:
+        fd, audio_path = tempfile.mkstemp(prefix='robot_voice_', suffix='.wav')
+        os.close(fd)
+        worker = None
+        try:
+            # A cancelled capture closes arecord before the next one opens it.
+            while not stop_event.is_set():
+                if self.capture_lock.acquire(timeout=.05):
+                    break
             else:
-
-                self.get_logger().info(asr_text)
-                self.get_logger().info("okay😀, let me think for a moment...")
-                self.asr_pub_result(asr_text)  # 发布 ASR结果 / Publish ASR result
-        else:
-            return
+                return
+            try:
+                # Overlap the cloud SDK import with the user speaking.
+                if (self.regional_setting == 'China' and self.use_oline_asr
+                        and not stop_event.is_set()):
+                    worker = WarmAsrWorker(self.language, stop_event,
+                                           self.asr_timeout_s)
+                recorded = self.listen_for_speech(stop_event, audio_path)
+            finally:
+                self.capture_lock.release()
+            if not recorded or stop_event.is_set():
+                return
+            asr_text = self.ASR_conversion(audio_path, stop_event, worker)
+            with self.session_lock:
+                if stop_event.is_set() or self.stop_event is not stop_event:
+                    return
+                if asr_text != 'error' and asr_text:
+                    self.get_logger().info(asr_text)
+                    self.asr_pub_result(asr_text)
+                    return
+            self.get_logger().warn('No speech command recognized; please try again')
+            self._play_prompt(self.error_response, stop_event)
+        finally:
+            if worker is not None:
+                worker.close()
+            os.unlink(audio_path)
 
     def system_sound_init(self):  # 初始化系统声音相关的功能 / Initialize system sound functionality
         pkg_path=get_package_share_directory('largemodel')
@@ -149,7 +196,9 @@ class ASRNode(Node):
         except Exception as e:
             self.get_logger().error(f"Audio output init failed: {e}")
 
-    def _play_prompt(self, name):
+    def _play_prompt(self, name, stop_event=None):
+        if stop_event is not None and stop_event.is_set():
+            return
         path = self.audio_dict.get(name)
         if not path or not os.path.exists(path):
             self.get_logger().warn(f"Prompt audio missing: {path}")
@@ -160,6 +209,9 @@ class ASRNode(Node):
             pygame.mixer.music.load(path)
             pygame.mixer.music.play()
             while pygame.mixer.music.get_busy():
+                if stop_event is not None and stop_event.is_set():
+                    pygame.mixer.music.stop()
+                    break
                 time.sleep(0.02)
         except Exception as e:
             self.get_logger().warn(f"Prompt playback failed: {e}")
@@ -211,7 +263,43 @@ class ASRNode(Node):
         msg=String(data=asr_result)
         self.asr_pub.publish(msg)
 
-    def ASR_conversion(self, input_file:str)->str:
+    def ASR_conversion(self, input_file:str, stop_event=None, worker=None)->str:
+        stop_event = stop_event or self.stop_event
+        if self.regional_setting == 'China' and self.use_oline_asr:
+            output = None
+            if worker is not None:
+                try:
+                    output = worker.recognize(input_file)
+                except TimeoutError as exc:
+                    self.get_logger().warn(f'Online ASR timed out: {exc}')
+                    return 'error'
+                except RuntimeError as exc:
+                    self.get_logger().warn(
+                        f'{exc}; retrying in a fresh worker')
+                    output = None
+            if output is None:
+                if stop_event.is_set():
+                    return None
+                try:
+                    output = run_cancellable(
+                        [sys.executable, '-m', 'utils.asr_worker',
+                         input_file, self.language],
+                        stop_event, self.asr_timeout_s)
+                except (TimeoutError, RuntimeError) as exc:
+                    self.get_logger().warn(f'Online ASR failed: {exc}')
+                    return 'error'
+            if output is None:
+                return None
+            try:
+                result = json.loads(output.strip().splitlines()[-1])
+            except (ValueError, IndexError) as exc:
+                self.get_logger().warn(f'Unreadable ASR worker output: {exc}')
+                return 'error'
+            if result[0] == 'ok' and len(result) > 1 and result[1]:
+                return result[1]
+            detail = result[1] if len(result) > 1 else 'unknown error'
+            self.get_logger().warn(f'Online ASR failed: {detail}')
+            return 'error'
         if self.regional_setting == "international":  
             if self.use_oline_asr:
                 res=rec_wav_music_en()
@@ -242,21 +330,48 @@ class ASRNode(Node):
                     self.get_logger().error(f'ASR Error:{result[1]}')  # ASR error.
                     return 'error'            
 
-    def listen_for_speech(self):
+    def ready_prompt(self, stop_event):
+        if self.wake_reply_audio:
+            # Play the spoken reply before arecord opens, so it cannot enter
+            # the capture buffer.
+            self._play_prompt(self.first_response, stop_event)
+            return
+        # Short local beep: the user needs to know the wake word was heard.
+        # It runs before the caller opens arecord, so the tone can never be
+        # fed to VAD; wait for it to finish (plus acoustic tail) first.
+        try:
+            if not pygame.mixer.get_init():
+                pygame.mixer.init()
+            config = pygame.mixer.get_init()
+            if not config:
+                return
+            rate, sample_format, channels = config
+            if sample_format != -16:
+                return
+            count = max(1, int(rate * .08))
+            samples = array.array('h', (
+                int(3000 * math.sin(2*math.pi*1200*i/rate) *
+                    math.sin(math.pi*i/count))
+                for i in range(count) for _ in range(channels)))
+            pygame.mixer.Sound(buffer=samples.tobytes()).play()
+            time.sleep(count / rate + .06)
+        except Exception as e:
+            self.get_logger().warn(f'Prompt playback failed: {e}')
+
+    def listen_for_speech(self, stop_event, audio_path):
         """用系统 arecord 采集 16 kHz 单声道 PCM。
 
         主机 ai_host 的 PortAudio/ALSA 插件不完整，PyAudio 打开设备会
         失败或段错误；arecord 走系统 ALSA 的 plug 插件，稳定且能直接
         重采样到 16 kHz。
         """
-        audio_buffer = []       # Store audio data. / 存储音频数据。
-        silence_counter = 0     # Silence counter. / 静音计数器。
-        MAX_SILENCE_FRAMES = 90  # 30帧*30ms=900ms静音后停止 / Stop after 900ms of silence (30 frames * 30ms)
-        speaking = False  # Flag indicating speech activity. / 语音活动标志。
+        utterance = UtteranceBuffer(self.frame_duration_ms, self.pre_roll_ms,
+                                    self.silence_duration_ms,
+                                    self.min_speech_ms,
+                                    self.speech_rms_threshold)
         frame_counter = 0  # Frame counter. / 计数器。
         max_frames = max(1, int(self.max_record_seconds * 1000 /
                                 self.frame_duration_ms))
-        ended_by_silence = False
         frame_samples = int(self.sample_rate * self.frame_duration_ms / 1000)
         frame_bytes = frame_samples * 2
         device = self.mic_alsa_device or 'plughw:2,0'
@@ -264,27 +379,32 @@ class ASRNode(Node):
                '-r', str(self.sample_rate), '-f', 'S16_LE',
                '-c', '1', '-t', 'raw', '-q']
 
-        # Prompt the user to speak via the buzzer. / 通过蜂鸣器提示用户讲话。
-        self.pub_beep.publish(UInt16(data = 1))
-        time.sleep(0.5)
-        self.pub_beep.publish(UInt16(data = 0))
-
         # 清掉 conda 的 ALSA/LD_LIBRARY_PATH，否则 /usr/bin/arecord 会加载
         # ai_host 自带的 libasound，缺少 pulse 插件后无法打开设备。
         env = os.environ.copy()
         for key in ('LD_LIBRARY_PATH', 'ALSA_CONFIG_PATH', 'ALSA_PLUGIN_DIR'):
             env.pop(key, None)
 
+        self.ready_prompt(stop_event)
+        if stop_event.is_set():
+            return False
         proc = None
         try:
             proc = subprocess.Popen(
                 cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+            # select avoids an unbounded stdout.read when a USB mic stalls.
+            pending = bytearray()
+            deadline = time.monotonic() + self.max_record_seconds + 2.
+            prompted = False
             while True:
-                if self.stop_event.is_set():
+                if stop_event.is_set():
                     return False
-
-                frame = proc.stdout.read(frame_bytes)  # Read 30 ms of PCM. / 读取音频数据。
-                if not frame or len(frame) < frame_bytes:
+                if time.monotonic() > deadline:
+                    raise TimeoutError('microphone capture timed out')
+                if not select.select([proc.stdout], [], [], .1)[0]:
+                    continue
+                chunk = os.read(proc.stdout.fileno(), frame_bytes-len(pending))
+                if not chunk:
                     err = ''
                     if proc.poll() is not None:
                         try:
@@ -295,31 +415,21 @@ class ASRNode(Node):
                     self.get_logger().error(
                         f'Microphone capture stopped (device {device}): {err[:300]}')
                     return False
+                pending.extend(chunk)
+                if len(pending) < frame_bytes:
+                    continue
+                frame, pending = bytes(pending), bytearray()
+                if not prompted:
+                    self.get_logger().info('Listening ready')
+                    prompted = True
                 is_speech = self.vad.is_speech(frame, self.sample_rate)  # VAD detection. / VAD检测。
-
-                if is_speech:
-                    # Detected speech activity. / 检测到语音活动。
-                    speaking = True
-                    audio_buffer.append(frame)
-                    silence_counter = 0
-                else:
-                    if speaking:
-                        # Detect silence after speech activity. / 在语音活动后检测静音。
-                        silence_counter += 1
-                        audio_buffer.append(frame)  # Continue recording buffer. / 持续记录缓冲。
-
-                        # End recording when silence duration meets the threshold. / 静音持续时间达标时结束录音。
-                        if silence_counter >= MAX_SILENCE_FRAMES:
-                            ended_by_silence = True
-                            break
+                if utterance.feed(frame, is_speech):
+                    break
                 frame_counter += 1
                 if frame_counter >= max_frames:
                     self.get_logger().info(
                         f'录音达到 {self.max_record_seconds:g} s 上限，停止')
                     break
-                if frame_counter % 2 == 0:
-                    self.get_logger().info('1' if is_speech else '-')
-                    # Real-time status display.
         except Exception as e:
             self.get_logger().error(f'Microphone capture failed: {e}')
             return False
@@ -330,23 +440,27 @@ class ASRNode(Node):
                     proc.wait(timeout=1.0)
                 except subprocess.TimeoutExpired:
                     proc.kill()
+                    proc.wait(timeout=1.0)
+            if proc is not None:
+                proc.stdout.close()
+                proc.stderr.close()
 
         # Save valid recording (remove trailing silence). / 保存有效录音（去除尾部静音）。
-        if speaking and len(audio_buffer) > 0:
-            # Only trim when the silence detector ended the recording.  A
-            # 6-second cap may cut while the user is still speaking; trimming
-            # 900 ms there would drop real speech.
-            if ended_by_silence and len(audio_buffer) > MAX_SILENCE_FRAMES:
-                clean_buffer = audio_buffer[:-MAX_SILENCE_FRAMES]
-            else:
-                clean_buffer = audio_buffer
-
-            with wave.open(self.user_speechdir, 'wb') as wf:
+        if utterance.speaking and not stop_event.is_set():
+            with wave.open(audio_path, 'wb') as wf:
                 wf.setnchannels(1)
                 wf.setsampwidth(2)
                 wf.setframerate(self.sample_rate)
-                wf.writeframes(b''.join(clean_buffer))
+                wf.writeframes(utterance.pcm())
+                self.get_logger().info(
+                    f'Recording complete: {len(utterance.pcm())/(2*self.sample_rate):.2f}s')
                 return True
+
+    def close(self):
+        self.stop_event.set()
+        self.serial_port.close()
+        if self.current_thread:
+            self.current_thread.join(timeout=2.)
 
 
 
@@ -358,6 +472,7 @@ def main(args=None):
     except KeyboardInterrupt:
         pass
     finally:
+        sense_voice_node.close()
         sense_voice_node.destroy_node()
         rclpy.shutdown()
 

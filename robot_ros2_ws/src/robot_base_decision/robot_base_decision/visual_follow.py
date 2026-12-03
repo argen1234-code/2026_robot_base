@@ -5,8 +5,8 @@ from .person_approach import iou, select_centered_person
 
 
 DEFAULT_CONFIG = {
-    'target_distance_m': .05, 'resume_margin_m': .05,
-    'approach_deadband_m': .02,
+    'target_distance_m': .02, 'resume_margin_m': .05,
+    'approach_deadband_m': 0.,
     'max_linear_mps': .24, 'invalid_depth_speed_mps': .07,
     'distance_gain': 1.8, 'max_angular_rps': .55, 'centering_gain': 2.8,
     'image_yaw_sign': -1.,

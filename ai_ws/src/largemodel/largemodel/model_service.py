@@ -1,6 +1,8 @@
+import hashlib
 import os
 import re
 import math
+import shutil
 import tempfile
 import time
 import cv2
@@ -15,6 +17,7 @@ from geometry_msgs.msg import PoseStamped
 from tf2_ros import Buffer, TransformListener
 from utils import large_model_interface
 from utils.paths import package_root
+from utils.follow_announcement import FollowAnnouncement
 from utils.tools_manager import ToolsManager
 from ament_index_python.packages import get_package_share_directory
 import threading
@@ -73,7 +76,7 @@ WAKE_WORDS = (
 
 STOP_PATTERN = re.compile(
     r"(?:请|麻烦|马上|立刻|现在|赶紧|快)*"
-    r"(?:停止导航|停止任务|停止|停下来|停下|停住|停一下|停|别动|不要动)"
+    r"(?:停止跟随(?:模式)?|结束跟随(?:模式)?|停止导航|停止任务|停止|停下来|停下|停住|停一下|停|别动|不要动)"
     r"(?:吧|呀|啊|一下)?"
 )
 
@@ -84,11 +87,26 @@ MOVE_PATTERN = re.compile(
 APPROACH_PATTERN = re.compile(
     r"(?:丢垃圾|扔垃圾|来找我|到我身边|到我这里|来我这边|需要你|过来)"
 )
+VISUAL_MODE_PATTERN = re.compile(r'(?:跟随|跟着我|跟我走|靠近模式|靠近一次)')
 CONFIRM_WORDS = {
     '好', '好的', '好呀', '是', '是的', '对', '对的', '可以', '需要',
     '确认', '行', '行吧', '嗯', '嗯嗯', '不用', '不要', '取消', '算了',
     '停', '停下', '停止',
 }
+
+# Fixed decision-layer prompts: pre-synthesize once so a confirmation starts
+# immediately instead of waiting for the cloud TTS round trip.
+PREWARM_TTS_TEXTS = (
+    '好的，我这就过来',
+    '好的，我会跟着你的',
+    '好的，那现在需要我去到你身边吗？',
+    '好的，已停止。',
+    '好的，已取消。',
+    '没有听到确认，已取消。',
+    '好的，已开启跟随模式。',
+    '好的，已开启靠近模式。',
+    '确认向前方走1米吗？',
+)
 
 SUMMON_PATTERN = re.compile(
     r"(?:请|麻烦|快|你|垃圾桶|小垃圾桶)*"
@@ -131,6 +149,13 @@ class LargeModelService(Node):
         self.summon_lock = threading.Lock()
         self.summon_in_progress = False
         self.audio_lock = threading.Lock()
+        self.follow_announcer = FollowAnnouncement(
+            os.path.join(get_package_share_directory('largemodel'),
+                         'resources_file', 'mode_announcements'),
+            self.get_logger(), self.audio_lock, enabled=not self.text_chat_mode)
+        self.follow_announcement_sub = self.create_subscription(
+            String, '/decision/follow_announcement',
+            lambda msg: self.follow_announcer.submit(msg.data), 10)
 
         # Latest LiDAR scan, used for range estimation at the visual bearing.
         self.latest_scan = None
@@ -349,7 +374,8 @@ class LargeModelService(Node):
         self._last_decision_speak = text
         self._last_decision_speak_at = now
         self.get_logger().info(f'Decision speak: {text}')
-        threading.Thread(target=self._safe_play_audio, args=(text,),
+        # Decision prompts are fixed strings, so their audio can be cached.
+        threading.Thread(target=self._safe_play_audio, args=(text, True),
                          daemon=True).start()
 
     def scan_callback(self, msg):
@@ -788,7 +814,16 @@ class LargeModelService(Node):
                 )
                 time.sleep(1)
         self.model_client.tts_model_init(model_type, self.language)
+        # Fixed decision prompts repeat verbatim; cache their audio so the
+        # reply starts immediately instead of waiting ~2.5 s for cloud TTS.
+        self.tts_cache_dir = os.path.join(
+            os.path.expanduser('~'), '.cache', 'robot_tts')
+        os.makedirs(self.tts_cache_dir, exist_ok=True)
+        self.tts_cache_ext = os.path.splitext(self.tts_out_path)[1] or '.mp3'
         self.get_logger().info(f'TTS initialized with {model_type} model')
+        # Warm the cache in the background so the first confirmation after a
+        # restart is as fast as later ones.
+        threading.Thread(target=self._prewarm_tts_cache, daemon=True).start()
 
     # Wake-up callback. / 唤醒回调。
     def wakeup_callback(self, msg):
@@ -920,7 +955,8 @@ class LargeModelService(Node):
         short = text.strip().strip('。！!，, ')
         if self.decision_mode and (
                 intent == "summon" or APPROACH_PATTERN.search(text) or
-                MOVE_PATTERN.search(text) or short in CONFIRM_WORDS):
+                MOVE_PATTERN.search(text) or VISUAL_MODE_PATTERN.search(text) or
+                short in CONFIRM_WORDS):
             self.get_logger().info(
                 "Decision mode: task deferred to decision layer")
             return
@@ -1356,7 +1392,60 @@ class LargeModelService(Node):
         self.current_thread.daemon = True
         self.current_thread.start()
 
-    def _safe_play_audio(self, text_to_speak: str):
+    def _tts_cache_path(self, text):
+        key = hashlib.sha256('|'.join(map(str, (
+            getattr(self.model_client, 'model_type', ''),
+            getattr(self.model_client, 'oline_tts_model', ''),
+            getattr(self.model_client, 'voice_tone', ''),
+            self.language, text))).encode('utf-8')).hexdigest()[:32]
+        return os.path.join(self.tts_cache_dir, key + self.tts_cache_ext)
+
+    @staticmethod
+    def _usable_audio(path):
+        try:
+            return os.path.isfile(path) and os.path.getsize(path) > 1024
+        except OSError:
+            return False
+
+    def _cache_tts(self, text):
+        """Synthesize one prompt into the cache; safe to call concurrently."""
+        cached = self._tts_cache_path(text)
+        if self._usable_audio(cached):
+            return True
+        base, ext = os.path.splitext(cached)
+        temp = f'{base}.{os.getpid()}.{time.time_ns()}{ext}'
+        try:
+            self.model_client.voice_synthesis(text, temp)
+            if not self._usable_audio(temp):
+                self.get_logger().warn(f'TTS synthesis produced no audio: {text}')
+                return False
+            os.replace(temp, cached)
+            self.get_logger().info(f'TTS cached: {text}')
+            return True
+        except Exception as e:
+            self.get_logger().warn(f'TTS cache synthesis failed: {e}')
+            return False
+        finally:
+            if os.path.exists(temp):
+                try:
+                    os.unlink(temp)
+                except OSError:
+                    pass
+
+    def _prewarm_tts_cache(self):
+        # The first websocket after startup can time out; retry before giving
+        # up, otherwise the most important confirmation stays uncached.
+        time.sleep(2.)
+        for text in PREWARM_TTS_TEXTS:
+            for _ in range(4):
+                if self._cache_tts(text):
+                    break
+                time.sleep(2.)
+            else:
+                self.get_logger().warn(f'TTS prewarm skipped: {text}')
+        self.get_logger().info('TTS prompt cache warm')
+
+    def _safe_play_audio(self, text_to_speak: str, cache=False):
         """
         Synthesizes and plays all non-empty messages only in non-text chat mode.
         /
@@ -1367,7 +1456,17 @@ class LargeModelService(Node):
                 # Serialize synthesis/playback: the summon worker, nav status
                 # callbacks and normal chat can all request speech at once.
                 with self.audio_lock:
-                    self.model_client.voice_synthesis(text_to_speak, self.tts_out_path)
+                    if cache:
+                        if not self._cache_tts(text_to_speak):
+                            return
+                        self.play_audio_async(self._tts_cache_path(text_to_speak))
+                        return
+                    self.model_client.voice_synthesis(
+                        text_to_speak, self.tts_out_path)
+                    if not self._usable_audio(self.tts_out_path):
+                        self.get_logger().error(
+                            f'TTS synthesis produced no audio: {text_to_speak}')
+                        return
                     self.play_audio_async(self.tts_out_path)
             except Exception as e:
                 self.get_logger().error(f"Safe audio playback failed: {e}")
@@ -1510,6 +1609,7 @@ def main(args=None):
     except Exception as e:
         model_service.get_logger().error(f"Unexpected error: {e}")
     finally:
+        model_service.follow_announcer.close()
         # Clean up temporary files. / 清理临时文件。
         model_service.cleanup_temp_image()
         model_service.cleanup_message_file()

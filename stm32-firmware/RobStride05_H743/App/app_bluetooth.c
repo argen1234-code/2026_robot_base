@@ -16,10 +16,9 @@ static uint32_t last_was_cr,escape_pending;
 /* Only side-effect-free queries may be completed by an idle, unterminated
  * frame. Motion/ARM/configuration always require an explicit terminator. */
 #define BT_IDLE_FRAME_MS 60U
-/* Minimal manual hold: latched by STOP/DISARM/timeout/fault, cleared only by
- * an explicit RELEASE. It is deliberately separate from motor ownership so
- * Bluetooth can still ARM while the ROS/USB bridge stays locked out. */
-static uint32_t manual_hold;
+/* Authorization is separate from the active manual lease. A handoff epoch
+ * survives short button presses so the host cannot miss cancelling old work. */
+static uint32_t manual_active,handoff_epoch,handoff_pending;
 static MotorCommand limits;
 
 static void reply(const char *text)
@@ -49,37 +48,49 @@ static void error(uint32_t result)
  char text[40];g_bt_debug.result=result;g_bt_debug.rejected++;
  snprintf(text,sizeof(text),"ERR %lu\r\n",(unsigned long)result);reply(text);
 }
-/* Latch the hold and stop at zero. AppMotor_StopAll() cancels both local
- * transports; AppBluetooth_Cancel() intentionally preserves manual_hold. */
+/* Stop both transports; preserve the handoff barrier until a fresh host task. */
 static void hold_stop(void)
 {
- manual_hold=1;
  AppMotor_StopAll();
+ manual_active=0;
 }
 /* Lease/UART loss: zero the running target and disarm Bluetooth. A partial
  * ARM transaction still needs the full stop so it cannot finish unauthorized. */
 static void hold_zero(void)
 {
- manual_hold=1;
  AppUsb_Cancel();
  if(g_bt_debug.arm_phase)AppMotor_StopAll();
  else AppBluetooth_Cancel();
+ manual_active=0;
 }
 uint32_t AppBluetooth_OwnsMotors(void)
-{return g_bt_debug.armed || g_bt_debug.arm_phase;}
+{return manual_active || g_bt_debug.arm_phase;}
 uint32_t AppBluetooth_BlocksUsb(void)
-{return (AppBluetooth_OwnsMotors() || manual_hold) ? 1U : 0U;}
+{return (AppBluetooth_OwnsMotors() || handoff_pending) ? 1U : 0U;}
+uint32_t AppBluetooth_HandoffEpoch(void){return handoff_epoch;}
+uint32_t AppBluetooth_ManualActive(void){return AppBluetooth_OwnsMotors();}
+uint32_t AppBluetooth_AcknowledgeHandoff(void)
+{
+ if(AppBluetooth_OwnsMotors())return RESULT_BUSY;
+ handoff_pending=0;return RESULT_OK;
+}
+static void manual_begin(void)
+{
+ if(!manual_active){handoff_epoch++;handoff_pending=1;}
+ manual_active=1;AppUsb_Cancel();
+}
 void AppBluetooth_Cancel(void)
 {
  if(AppBluetooth_OwnsMotors())AppMotor_PairTargets(0,0);
  g_bt_debug.armed=g_bt_debug.arm_phase=g_bt_debug.moving=0;
+ manual_active=0;
  waiting=authorizing=0;parser_reset();motion[0]='\0';
  BspBluetooth_DiscardRx();
 }
 void AppBluetooth_Init(void)
 {
  memset((void *)&g_bt_debug,0,sizeof(g_bt_debug));
- manual_hold=0;
+ manual_active=handoff_epoch=handoff_pending=0;
  memset(&limits,0,sizeof(limits));
  limits.confirm_key=APP_ENABLE_KEY;limits.speed_limit_rad_s=APP_DEFAULT_SPEED_CAP;
  limits.current_limit_a=APP_DEFAULT_CURRENT_A;limits.accel_rad_s2=APP_DEFAULT_ACCEL;
@@ -118,6 +129,7 @@ static uint32_t move(const char *token,uint32_t now)
  else if(!strcmp(token,"BR")){right=-speed;}
  else return RESULT_BAD_COMMAND;
  if(!g_bt_debug.armed)return RESULT_STATE;
+ if(!manual_active)manual_begin();
  raw[g_bt_debug.left_slot]=left*g_bt_debug.left_sign;
  raw[1U-g_bt_debug.left_slot]=right*g_bt_debug.right_sign;
  result=AppMotor_RemoteTargets(raw[0],raw[1]);
@@ -135,22 +147,21 @@ static void process(uint32_t now)
  if(!strcmp(frame,"PING")){reply("PONG RS05-BT/1\r\n");return;}
  if(!strcmp(frame,"STATUS")){state();return;}
  if(!strcmp(frame,"RELEASE")) {
-  /* Explicitly end the manual hold. Stopping also clears USB ownership and
-   * zeroes its pending command tick, so no old speed can be replayed; a new
-   * USB ARM plus a fresh velocity frame is required from here. */
-  AppMotor_StopAll();AppUsb_Cancel();manual_hold=0;
+  /* Compatibility stop. New tasks acknowledge any pending handoff themselves. */
+  AppMotor_StopAll();AppUsb_Cancel();manual_active=0;
   g_bt_debug.result=RESULT_OK;reply("OK RELEASE\r\n");return;
  }
  if(!strcmp(frame,"!") || !strcmp(frame,"DISARM")) {
+  manual_begin();
   hold_stop();g_bt_debug.result=RESULT_OK;reply("OK DISARM\r\n");return;
  }
  if(!strcmp(frame,"S") || !strcmp(frame,"STOP")) {
-  /* Stop is accepted even before ARM. Latch the hold first so a speed frame
-   * from the ROS bridge cannot overwrite it on the next service cycle. */
-  manual_hold=1;AppUsb_Cancel();
+  /* Record even a short STOP so old USB streams cannot restart the task. */
+  manual_begin();
   if(g_bt_debug.arm_phase)AppMotor_StopAll();
   else if(g_bt_debug.armed)AppMotor_PairTargets(0,0);
   else AppMotor_RemoteStop();
+  manual_active=0;
   g_bt_debug.moving=0;motion[0]='\0';g_bt_debug.result=RESULT_OK;reply("OK S\r\n");return;
  }
  if(!strcmp(frame,"ARM") || !strcmp(frame,"~") || !strcmp(frame,"RESUME")) {
@@ -158,21 +169,25 @@ static void process(uint32_t now)
   if(g_bt_debug.arm_phase){reply("PENDING ARM\r\n");return;}
   if(g_bt_debug.armed){g_bt_debug.result=RESULT_OK;reply("OK ARM\r\n");return;}
   if(g_debug.drive.active || AppChassis_Active()){error(RESULT_BUSY);return;}
-  /* Every manual session retains priority after any cancellation or fault. */
-  manual_hold=1;
-  if(usb_owned)AppUsb_Cancel(); /* hand over at zero, never dual ownership */
   result=AppMotor_PairReady(2);
+  /* ARM alone authorizes the handset; it does not interrupt a ready USB
+   * session. Only an actual direction/STOP takes control. */
+  if(result==RESULT_OK) {
+   g_bt_debug.armed=1;g_bt_debug.result=RESULT_OK;reply("OK ARM\r\n");return;
+  }
+  manual_begin();
   if(result!=RESULT_OK && usb_owned) {
    /* USB was mid-transaction: abandon its partial jobs at zero, then run the
     * normal Bluetooth PREPARE/ENABLE transaction below. */
    AppMotor_StopAll();
+   manual_active=1;
    result=AppMotor_PairReady(2);
   }
   if(result==RESULT_OK) {
-   g_bt_debug.armed=1;g_bt_debug.result=RESULT_OK;AppMotor_PairTargets(0,0);reply("OK ARM\r\n");return;
+   g_bt_debug.armed=1;manual_active=0;g_bt_debug.result=RESULT_OK;AppMotor_PairTargets(0,0);reply("OK ARM\r\n");return;
   }
   result=AppMotor_AuthorizePair();
-  if(result!=RESULT_OK && result!=RESULT_OFFLINE){error(result);return;}
+  if(result!=RESULT_OK && result!=RESULT_OFFLINE){manual_active=0;error(result);return;}
   authorizing=(result==RESULT_OFFLINE);
   g_bt_debug.arm_phase=1;waiting=0;arm_tick=now;
   g_bt_debug.result=RESULT_PENDING;reply("PENDING ARM\r\n");return;
@@ -209,6 +224,7 @@ static void process(uint32_t now)
  result=move(frame,now);
  if(result) {
   if(g_bt_debug.moving)AppBluetooth_Cancel();
+  else manual_active=0;
   error(result);return;
  }
  g_bt_debug.result=RESULT_OK;g_bt_debug.accepted++;reply("OK MOVE\r\n");
@@ -217,19 +233,21 @@ void AppBluetooth_Service(uint32_t now)
 {
  uint8_t byte;uint32_t budget=128,result,slot,errors=BspBluetooth_Errors();
  if(errors!=g_bt_debug.uart_errors) {
-  /* UART loss is a motion fault: stop and latch the hold so ROS cannot resume. */
-  g_bt_debug.uart_errors=errors;hold_zero();error(RESULT_OFFLINE);
+  /* UART loss ends the lease; the handoff barrier still prevents old work. */
+  g_bt_debug.uart_errors=errors;
+  if(AppBluetooth_OwnsMotors())hold_zero();
+  else AppBluetooth_Cancel();
+  error(RESULT_OFFLINE);
  }
  if(g_bt_debug.moving && now-g_bt_debug.last_motion_ms>=APP_BT_TIMEOUT_MS) {
-  /* Motion lease expired without a new direction: stop at zero but KEEP the
-   * armed session and manual hold. This is a direction pause, not a DISARM;
-   * F/L/R can resume immediately and H never restores the old direction. */
+  /* Expiry ends ownership at zero but keeps handset authorization. F/L/R can
+   * reacquire immediately; H never restores the old direction. */
   AppMotor_PairTargets(0,0);
-  g_bt_debug.moving=0;motion[0]='\0';
+  g_bt_debug.moving=0;manual_active=0;motion[0]='\0';
   g_bt_debug.timeouts++;g_bt_debug.result=RESULT_OK;
   reply("OK TIMEOUT STOP\r\n");
  }
- if(g_bt_debug.armed && (result=AppMotor_PairReady(2))!=RESULT_OK) {
+ if(manual_active && g_bt_debug.armed && (result=AppMotor_PairReady(2))!=RESULT_OK) {
   hold_stop();error(result);
  }
  if(g_bt_debug.arm_phase) {
@@ -247,7 +265,7 @@ void AppBluetooth_Service(uint32_t now)
   }else if(result==RESULT_OK) {
    if(waiting){g_bt_debug.arm_phase++;waiting=0;}
    if(g_bt_debug.arm_phase==5U) {
-    g_bt_debug.arm_phase=0;g_bt_debug.armed=1;g_bt_debug.result=RESULT_OK;
+    g_bt_debug.arm_phase=0;g_bt_debug.armed=1;manual_active=0;g_bt_debug.result=RESULT_OK;
     reply("OK ARM\r\n");
    }else {
     slot=(g_bt_debug.arm_phase-1U)&1U;

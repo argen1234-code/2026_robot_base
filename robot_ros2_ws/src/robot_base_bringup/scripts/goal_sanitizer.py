@@ -22,8 +22,8 @@ from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
 from rclpy.time import Time
-from robot_base_msgs.srv import SanitizeGoal
-from std_msgs.msg import String
+from robot_base_msgs.srv import SanitizeGoal, SetTask
+from std_msgs.msg import Bool, String
 from tf2_ros import Buffer, TransformListener
 
 
@@ -71,6 +71,13 @@ class GoalSanitizer(Node):
             self.get_parameter('clear_start_costmap').value)
 
         self.costmap = None
+        self.goal_epoch = 0
+        self.manual_active = False
+        self.claim_client = self.create_client(SetTask, '/chassis/claim_motion')
+        self.create_service(SetTask, '/goal_sanitizer/cancel_pending', self.cancel_pending)
+        self.create_subscription(Bool, '/stop_request', self.on_stop, 1)
+        self.create_subscription(Bool, '/chassis/manual_active', self.on_manual,
+            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.buffer = Buffer()
         self.listener = TransformListener(self.buffer, self)
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
@@ -197,6 +204,9 @@ class GoalSanitizer(Node):
 
     def on_sanitize_goal(self, request, response):
         """Service entry for decision-layer Nav2 goals (fail closed)."""
+        if self.manual_active:
+            response.success, response.message = False, 'Bluetooth manual control active'
+            return response
         goal = self.transform_goal(request.goal)
         if goal is None:
             response.success = False
@@ -221,7 +231,43 @@ class GoalSanitizer(Node):
         response.message = 'ok'
         return response
 
+    def cancel_pending(self, request, response):
+        self.goal_epoch += 1
+        response.success, response.message = True, 'pending external goal cancelled'
+        return response
+
+    def on_stop(self, message):
+        if message.data:
+            self.goal_epoch += 1
+
+    def on_manual(self, message):
+        self.manual_active = message.data
+        if message.data:
+            self.goal_epoch += 1
+
     def on_goal(self, goal):
+        self.goal_epoch += 1
+        epoch = self.goal_epoch
+        if self.manual_active or not self.claim_client.service_is_ready():
+            self.status('蓝牙遥控中或底盘未就绪，请结束遥控后重新下发目标')
+            return
+        request = SetTask.Request()
+        request.task, request.execute = 'navigation', True
+        future = self.claim_client.call_async(request)
+        def claimed(future):
+            if self.goal_epoch != epoch:
+                return
+            try:
+                response = future.result()
+                if response.success:
+                    self.forward_goal(goal)
+                else:
+                    self.status('拒绝目标：'+response.message)
+            except Exception as exc:
+                self.status('底盘接管失败：'+str(exc))
+        future.add_done_callback(claimed)
+
+    def forward_goal(self, goal):
         original = goal
         goal = self.transform_goal(goal)
         if goal is None:

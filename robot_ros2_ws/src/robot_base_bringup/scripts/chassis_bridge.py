@@ -22,7 +22,8 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.time import Time
 from sensor_msgs.msg import Imu
-from std_msgs.msg import Float32MultiArray, Int8, String
+from std_msgs.msg import Bool, Float32MultiArray, Int8, String
+from robot_base_msgs.srv import SetTask
 import serial
 from tf2_ros import Buffer, TransformListener
 
@@ -50,6 +51,7 @@ from chassis_protocol import (
     FLAG_MOTORS_READY,
     SERVICE_ARM,
     SERVICE_DISARM,
+    SERVICE_HANDOFF_ACK,
     TelemetryStream,
     result_name,
     service_frame,
@@ -76,6 +78,7 @@ class ChassisBridge(Node):
         self.declare_parameter('command_timeout', 0.25)
         self.declare_parameter('max_linear', 0.20)
         self.declare_parameter('max_angular', 0.45)
+        self.declare_parameter('require_task_claim', False)
         self.declare_parameter('imu_frame_id', 'base_link')
         self.declare_parameter('imu_topic', '/chassis/imu')
         self.declare_parameter('wheel_topic', '/chassis/wheel_speed')
@@ -114,6 +117,11 @@ class ChassisBridge(Node):
         self.remote_command = (0.0, 0.0)
         self.last_remote = None
         self.mode = 3
+        self.motion_inhibited = bool(self.get_parameter('require_task_claim').value)
+        self.bluetooth_active = False
+        self.bluetooth_epoch = None
+        self.handoff_at = 0.
+        self.firmware_version = 0
 
         self.armed = False
         self.armed_since = None
@@ -174,6 +182,12 @@ class ChassisBridge(Node):
                        durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.mode_pub = self.create_publisher(Int8, '/robot_mode', 10)
         self.mode_pub.publish(Int8(data=self.mode))
+        self.stop_pub = self.create_publisher(Bool, '/stop_request', 1)
+        self.manual_pub = self.create_publisher(
+            Bool, '/chassis/manual_active', QoSProfile(
+                depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        self.create_subscription(Bool, '/stop_request', self.on_stop, 1)
+        self.create_service(SetTask, '/chassis/claim_motion', self.on_claim)
         self.create_timer(0.05, self.tick)
         if not self.enabled:
             self.get_logger().warn(
@@ -184,6 +198,45 @@ class ChassisBridge(Node):
             self.get_logger().info('Person centering disabled by config')
 
     # ------------------------------------------------------------------ 输入
+    def on_stop(self, message):
+        if message.data:
+            self.motion_inhibited = True
+            self.last_command = self.last_remote = None
+
+    def on_claim(self, request, response):
+        source = request.task
+        if source == 'stop':
+            self.motion_inhibited = True
+            self.last_command = self.last_remote = None
+            response.success, response.message = True, 'motion gate closed'
+            return response
+        if source not in ('navigation', 'visual'):
+            response.success, response.message = False, 'unknown motion source'
+        elif self.bluetooth_active:
+            response.success, response.message = False, 'Bluetooth manual control is active'
+        elif self.device is None or self.last_telemetry is None or time.monotonic()-self.last_telemetry > .5:
+            response.success, response.message = False, 'MCU telemetry unavailable'
+        elif time.monotonic()-self.handoff_at < .35:
+            response.success, response.message = False, 'manual handoff is settling; retry'
+        elif request.execute and not self.enabled:
+            response.success, response.message = False, 'motor output disabled'
+        else:
+            try:
+                if self.firmware_version >= 3:
+                    self.device.write(service_frame(SERVICE_HANDOFF_ACK))
+                self.last_command = self.last_remote = None
+                self.command = self.remote_command = (0., 0.)
+                self.mode = 2 if source == 'visual' else 3
+                self.mode_pub.publish(Int8(data=self.mode))
+                self.motion_inhibited = False
+                self.last_arm_attempt = 0.
+                response.success, response.message = True, 'new '+source+' task owns motion'
+            except (serial.SerialException, OSError) as exc:
+                response.success, response.message = False, str(exc)
+                self.motion_inhibited = True
+                self._close()
+        return response
+
     def on_command(self, msg):
         if (abs(msg.linear.y) > 1e-6 or abs(msg.linear.z) > 1e-6 or
                 abs(msg.angular.x) > 1e-6 or abs(msg.angular.y) > 1e-6):
@@ -236,6 +289,19 @@ class ChassisBridge(Node):
         now = time.monotonic()
         self.last_telemetry = now
         self.telemetry_count += 1
+        self.firmware_version = msg['version']
+        epoch = msg.get('bluetooth_epoch', 0)
+        active = msg.get('bluetooth_active', False)
+        new_handoff = ((self.bluetooth_epoch is None and (epoch != 0 or active)) or
+                       (self.bluetooth_epoch is not None and epoch != self.bluetooth_epoch))
+        self.bluetooth_epoch, self.bluetooth_active = epoch, active
+        self.manual_pub.publish(Bool(data=active))
+        if new_handoff:
+            self.motion_inhibited = True
+            self.handoff_at = now
+            self.last_command = self.last_remote = None
+            self.stop_pub.publish(Bool(data=True))
+            self.get_logger().warn('Bluetooth takeover: cancel old tasks; wait for a new task')
 
         was_armed = self.armed
         self.armed = bool(msg['flags'] & FLAG_ARMED)
@@ -426,7 +492,7 @@ class ChassisBridge(Node):
 
     def _nav_command(self):
         """返回 ROS 约定下的 (linear_x, angular_z)；失效时归零。"""
-        if not self.enabled:
+        if not self.enabled or self.motion_inhibited or self.bluetooth_active:
             return 0.0, 0.0
         if self.mode == 2:
             fresh = (self.last_remote is not None and
@@ -439,7 +505,7 @@ class ChassisBridge(Node):
     def _command(self):
         linear, angular = self._nav_command()
         now = time.monotonic()
-        if not self.person_task_active(now):
+        if self.mode == 2 or not self.person_task_active(now):
             self.last_centering_yaw = 0.0
             self.last_centering_at = now
             self.center_block = None
@@ -473,7 +539,8 @@ class ChassisBridge(Node):
         try:
             # 只有显式 motor_enable:=true 才发 ARM；否则只发零速帧，
             # 保持下行链路可验证，但电机绝不会使能。
-            if self.enabled and not self.armed and now - self.last_arm_attempt >= 1.0:
+            if (self.enabled and not self.motion_inhibited and not self.bluetooth_active
+                    and not self.armed and now - self.last_arm_attempt >= 1.0):
                 self.last_arm_attempt = now
                 self.device.write(service_frame(SERVICE_ARM))
 

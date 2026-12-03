@@ -16,6 +16,7 @@ from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from geometry_msgs.msg import Twist
 from std_msgs.msg import Bool, Int8, String
+from robot_base_msgs.srv import SetTask
 
 from robot_base_decision.visual_follow_node import VisualFollowNode, WebHandler
 
@@ -35,6 +36,10 @@ class VisualFollowRosTest(unittest.TestCase):
             config='', distance=.20, execute=True, auto=False, follow=False,
             http_port=0, http_host='127.0.0.1'))
         self.peer = Node('visual_test_peer')
+        def claim(request, response):
+            response.success = True
+            return response
+        self.peer.create_service(SetTask, '/chassis/claim_motion', claim)
         self.executor = SingleThreadedExecutor()
         self.executor.add_node(self.node)
         self.executor.add_node(self.peer)
@@ -101,7 +106,7 @@ class VisualFollowRosTest(unittest.TestCase):
         self.wait(lambda: self.node.snapshot['output_linear_mps'] > 0)
 
     def test_single_arrival_callback_stops_before_timer_and_cannot_be_overwritten(self):
-        self.node.controller.cfg['target_distance_m'] = .05
+        self.node.controller.cfg['target_distance_m'] = .02
         self.node.controller.start()
         def packet(depth):
             stamp = time.time()
@@ -111,7 +116,7 @@ class VisualFollowRosTest(unittest.TestCase):
         with patch.object(self.node, 'publish_velocity', wraps=self.node.publish_velocity) as send:
             self.node.on_detection(packet(.15))
             self.assertGreater(send.call_args.args[0], 0)
-            self.node.on_detection(packet(.069))
+            self.node.on_detection(packet(.02))
             self.assertEqual(send.call_args.args, (0., 0.))
             self.assertTrue(self.node.snapshot['arrived_latched'])
             self.assertEqual(self.node.snapshot['state'], 'arrived')
@@ -121,7 +126,7 @@ class VisualFollowRosTest(unittest.TestCase):
             self.node.tick()
             self.assertEqual(send.call_args.args, (0., 0.))
             self.assertFalse(self.node.controller.active)
-            self.assertEqual(self.node.snapshot['distance_m'], .069)
+            self.assertEqual(self.node.snapshot['distance_m'], .02)
 
     def test_depth_dropout_keeps_forward_and_centering_in_both_modes(self):
         for follow in (False, True):
@@ -134,7 +139,7 @@ class VisualFollowRosTest(unittest.TestCase):
                           self.node.snapshot.get('output_linear_mps', 0) > 0)
                 self.depth, self.center = None, 350.
                 self.wait(lambda: self.node.snapshot['state'] == 'approaching_without_depth')
-                self.wait(lambda: self.velocities[-1][0] > 0 and self.velocities[-1][1] < 0)
+                self.wait(lambda: self.velocities and self.velocities[-1][0] > 0 and self.velocities[-1][1] < 0)
                 self.assertAlmostEqual(self.node.snapshot['output_linear_mps'], .07)
                 self.depth = .19
                 expected = 'holding_distance' if follow else 'arrived'
@@ -152,7 +157,7 @@ class VisualFollowRosTest(unittest.TestCase):
                 self.wait(lambda: 'depth_source_stamp' not in self.node.packet)
                 self.node.controller.start(follow=follow)
                 self.wait(lambda: self.node.snapshot['state'] == 'approaching_without_depth')
-                self.wait(lambda: self.velocities[-1][0] > 0 and self.velocities[-1][1] < 0)
+                self.wait(lambda: self.velocities and self.velocities[-1][0] > 0 and self.velocities[-1][1] < 0)
                 self.include_depth_stamp, self.depth_stamp_offset = True, -4.
                 self.wait(lambda: 'depth_source_stamp' in self.node.packet and
                           self.node.packet['source_stamp']-self.node.packet['depth_source_stamp'] > 3.)

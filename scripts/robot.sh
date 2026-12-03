@@ -7,7 +7,7 @@
 #
 # 默认全栈：导航重定位（最新地图）+ AI 语音 + 视觉 Astra+手部，
 # 决策层全部启动，电机不 ARM，Foxglove 关闭。
-# 独立视觉：start --task visual-approach|visual-follow [--motor] [--distance 0.05]
+# 独立视觉：start --task visual-approach|visual-follow [--motor] [--distance 0.02]
 # 不加 --motor 预览；加 --motor 启动即运行。网页 http://<pi>:8879。
 set -euo pipefail
 
@@ -207,6 +207,13 @@ if [[ "$DECISION" == "1" ]]; then
     DECISION=0
   fi
 fi
+START_DIRECT_VISUAL=0
+if [[ "$VISUAL_ONLY" == 1 || ( "$DECISION" == 1 && "$VISION_ASTRA" == 1 && "$NO_DEPTH" == 0 ) ]]; then
+  START_DIRECT_VISUAL=1
+  read -r PERSON_DEPTH_MIN_M PERSON_DEPTH_MAX_M VISUAL_MAX_LINEAR VISUAL_MAX_ANGULAR < <(python3 -c \
+    'import json,sys; c=json.load(open(sys.argv[1])); print(c["depth_min_m"],c["depth_max_m"],c["max_linear_mps"],c["max_angular_rps"])' \
+    "$ROOT/config/visual_follow.json")
+fi
 
 # --------------------------------------------------------------- preflight
 [[ "$NAV" != "none" && -e /dev/ydlidar ]] || [[ "$NAV" == "none" ]] || \
@@ -219,7 +226,7 @@ fi
 if [[ "$VISION_ASTRA" == "1" ]]; then
   [[ -e "$ASTRA_COLOR_DEVICE" ]] || die "/dev/astra-color missing (vision astra)"
 fi
-if [[ "$VISUAL_ONLY" == 1 ]]; then
+if [[ "$START_DIRECT_VISUAL" == 1 ]]; then
   [[ -f "$DEPTH_WS/install/setup.bash" ]] || die "visual task requires Orbbec depth workspace"
 fi
 if [[ "$AI" == "1" && "$VISION_ASTRA" == "0" ]]; then
@@ -395,6 +402,22 @@ AI_NAV_TOPIC="/goal_pose"
 AI_DECISION="false"
 [[ "$START_VOICE_DEC" == "1" ]] && AI_DECISION="true"
 if [[ "$AI" == "1" ]]; then
+  # Resolve the USB audio card by name: its ALSA id can change after a
+  # replug, and a missing card must never abort the stack.
+  USB_AUDIO_CARD="$(arecord -l 2>/dev/null | \
+    sed -n 's/^card \([0-9]\+\): .*[Uu][Ss][Bb] [Aa]udio.*/\1/p' | head -1)"
+  if [[ -n "$USB_AUDIO_CARD" ]]; then
+    # The C-Media USB mic enables AGC by default; it amplifies room noise
+    # until WebRTC VAD hears non-stop "speech" and every utterance hits the
+    # 6 s cap. Re-apply after every USB re-enumeration (reboot, replug).
+    amixer -c "$USB_AUDIO_CARD" sset 'Auto Gain Control' off >/dev/null 2>&1 || \
+      log "WARN: 未能关闭麦克风自动增益（amixer）"
+    # Keep TTS/prompts at a comfortable level after a reboot resets the mixer.
+    amixer -c "$USB_AUDIO_CARD" sset Speaker 70% >/dev/null 2>&1 || \
+      log "WARN: 未能设置扬声器音量（amixer）"
+  else
+    log "WARN: 未检测到 USB 音频设备，跳过音量/AGC 设置"
+  fi
   cat >"$LOG_DIR/ai.sh" <<EOF
 #!/usr/bin/env bash
 set -e
@@ -409,8 +432,11 @@ exec ros2 launch largemodel largemodel_control.launch.py \\
   "nav_goal_topic:=$AI_NAV_TOPIC"
 EOF
   launch_cmd ai "$MAMBA" run -n ai_host bash "$LOG_DIR/ai.sh"
-  wait_log ai 'LargeModelService node Initialization completed' 90 || \
-    log "WARN: AI 未确认初始化，见 $LOG_DIR/ai.log"
+  if ! wait_log ai 'LargeModelService node Initialization completed' 90 || \
+     ! wait_log ai 'asr_node Initialization completed' 60; then
+    stop_stack 0
+    die "AI/语音识别未就绪，见 $LOG_DIR/ai.log"
+  fi
   log "AI READY"
 fi
 
@@ -430,7 +456,7 @@ exec ros2 launch orbbec_camera astra.launch.py \\
 EOF
   launch_cmd depth "$MAMBA" run -n ros_jazzy bash "$LOG_DIR/depth.sh"
   if ! wait_log depth 'Start device' 45; then
-    if [[ "$VISUAL_ONLY" == 1 ]]; then
+    if [[ "$START_DIRECT_VISUAL" == 1 ]]; then
       stop_stack 0
       die "纯视觉模式深度启动失败，见 $LOG_DIR/depth.log"
     fi
@@ -474,7 +500,7 @@ exec python3 "$ROOT/tools/person_detector_node.py" \\
 EOF
   launch_cmd person "$MAMBA" run -n ai_host bash "$LOG_DIR/person.sh"
   if ! wait_log person 'person detector ready' 45; then
-    if [[ "$VISUAL_ONLY" == 1 ]]; then
+    if [[ "$START_DIRECT_VISUAL" == 1 ]]; then
       stop_stack 0
       die "纯视觉模式人像检测启动失败，见 $LOG_DIR/person.log"
     fi
@@ -506,8 +532,8 @@ EOF
 fi
 
 # ---- standalone visual path: no laser / SLAM / Nav2 / decision coordinator ----
-if [[ "$VISUAL_ONLY" == 1 ]]; then
-  if [[ "$MOTOR" == 1 ]]; then
+if [[ "$START_DIRECT_VISUAL" == 1 ]]; then
+  if [[ "$VISUAL_ONLY" == 1 && "$MOTOR" == 1 ]]; then
     cat >"$LOG_DIR/chassis.sh" <<EOF
 #!/usr/bin/env bash
 set -e
@@ -516,7 +542,7 @@ source "$ROOT/robot_ros2_ws/install/setup.bash"
 export ROS_DOMAIN_ID=1
 exec ros2 run robot_base_bringup chassis_bridge.py --ros-args \\
   --params-file "$ROOT/robot_ros2_ws/src/robot_base_bringup/config/imu_calibration.yaml" \\
-  -p enabled:=true -p max_linear:=$VISUAL_MAX_LINEAR -p max_angular:=$VISUAL_MAX_ANGULAR \\
+  -p enabled:=true -p require_task_claim:=true -p max_linear:=$VISUAL_MAX_LINEAR -p max_angular:=$VISUAL_MAX_ANGULAR \\
   -r cmd_vel_smoothed:=/visual_follow/unused_nav_velocity \\
   -r /person_nav/status:=/visual_follow/unused_nav_status \\
   -r /person_nav/centering_target:=/visual_follow/unused_nav_centering
@@ -530,7 +556,8 @@ source "\$CONDA_PREFIX/setup.bash"
 source "$ROOT/robot_ros2_ws/install/setup.bash"
 export ROS_DOMAIN_ID=1
 exec ros2 run robot_base_decision visual_follow \\
-  --config "$ROOT/config/visual_follow.json" --auto \\
+  --config "$ROOT/config/visual_follow.json" \\
+  $(if [[ "$VISUAL_ONLY" == 1 ]]; then echo --auto; else echo --managed; fi) \\
   $([[ "$TASK" == visual-follow ]] && echo --follow) \\
   $([[ "$MOTOR" == 1 ]] && echo --execute) \\
   ${VISUAL_DISTANCE:+--distance $VISUAL_DISTANCE}
@@ -562,8 +589,18 @@ exec ros2 launch robot_base_decision decision.launch.py \\
   "config:=$CONFIG"
 EOF
   launch_cmd decision "$MAMBA" run -n ros_jazzy bash "$LOG_DIR/decision.sh"
-  wait_log decision 'task coordinator ready' 30 || \
-    log "WARN: 决策层未确认启动，见 $LOG_DIR/decision.log"
+  if ! wait_log decision 'task coordinator ready' 30; then
+    stop_stack 0
+    die "任务协调器未就绪，见 $LOG_DIR/decision.log"
+  fi
+  if [[ "$START_VOICE_DEC" == 1 ]] && ! wait_log decision 'voice decision ready' 30; then
+    stop_stack 0
+    die "语音指令层未就绪，见 $LOG_DIR/decision.log"
+  fi
+  if [[ "$START_NAV_DEC" == 1 ]] && ! wait_log decision 'nav decision ready' 30; then
+    stop_stack 0
+    die "导航指令层未就绪，见 $LOG_DIR/decision.log"
+  fi
   log "决策层 READY"
 fi
 
@@ -576,7 +613,8 @@ cat <<EOF
   视觉       ${VISION}（Astra=$([[ $VISION_ASTRA == 1 ]] && echo on || echo off)，手部=$([[ $VISION_HAND == 1 ]] && echo on || echo off)）
   决策层     $([[ $DECISION == 1 ]] && echo "nav=$START_NAV_DEC voice=$START_VOICE_DEC vision=$START_VISION_DEC execute=$DECISION_EXECUTE" || echo off)
   Foxglove   $([[ $FOXGLOVE == 1 ]] && echo "ws://${IP:-<pi>}:8765" || echo off)
-  找人网页   $(if [[ $VISUAL_ONLY == 1 ]]; then echo "http://${IP:-<pi>}:8879"; elif [[ $START_VISION_DEC == 1 ]]; then echo "http://${IP:-<pi>}:8878"; else echo off; fi)
+  纯视觉网页 $([[ $START_DIRECT_VISUAL == 1 ]] && echo "http://${IP:-<pi>}:8879" || echo off)
+  导航找人页 $([[ $START_VISION_DEC == 1 ]] && echo "http://${IP:-<pi>}:8878" || echo off)
   日志       $LOG_DIR
   停止       scripts/robot.sh stop
 EOF

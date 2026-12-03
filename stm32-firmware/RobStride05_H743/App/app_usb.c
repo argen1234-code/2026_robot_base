@@ -419,6 +419,8 @@ static void down_complete(uint32_t now)
     uint32_t result = arm_start(now);
     /* Report BUSY verbatim when Bluetooth owns the motors or holds them. */
     g_usb_debug.last_result = result;
+  } else if (down[2] == APP_USB_CMD_HANDOFF_ACK) {
+    g_usb_debug.last_result = AppBluetooth_AcknowledgeHandoff();
   } else if (down[2] == APP_USB_CMD_DISARM) {
     /* Never let USB DISARM cancel a Bluetooth-held/owned motors. */
     if (AppBluetooth_BlocksUsb()) {
@@ -540,6 +542,8 @@ static void send_telemetry(uint32_t now)
   put_u32(&p, cmd_frames);
   put_u32(&p, g_usb_debug.rx_bad);
   put_u32(&p, tx_busy_count);
+  put_u32(&p, AppBluetooth_HandoffEpoch());
+  put_u32(&p, AppBluetooth_ManualActive());
 
   if ((uint32_t)(p - telem) != APP_USB_TELEMETRY_SIZE - 1U) {
     return; /* 组帧长度错位：宁可整帧不发，也不发错位数据。 */

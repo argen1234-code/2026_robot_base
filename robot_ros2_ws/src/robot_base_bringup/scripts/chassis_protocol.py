@@ -2,7 +2,7 @@
 
 下行（Pi -> MCU）
   AA 55 | mode u8 | vx f32 | wz f32 | xor        12 字节
-  BB 55 | cmd u8  | xor                          4 字节，1=ARM 2=DISARM
+  BB 55 | cmd u8  | xor                          4 字节，1=ARM 2=DISARM 3=HANDOFF_ACK
 
 上行（MCU -> Pi）
   CC 55 | ver | flags | mode | seq u16 | tick_ms u32
@@ -15,7 +15,8 @@
         | acc_x | acc_y | acc_z
         | req_left | req_right
         | last_result u32 | rx_frames u32 | rx_bad u32 | tx_busy u32
-        | xor                                    104 字节
+        | bluetooth_epoch u32 | bluetooth_active u32 (v3)
+        | xor                                    v2=104 / v3=112 字节
 
 约定：下行 vx<0 表示前进、wz<0 表示左转；上行轮速为“前进为正”的车辆坐标，
 角度单位为度、陀螺为度/秒、加速度为 g。
@@ -26,12 +27,13 @@ import struct
 # ---- 下行 -------------------------------------------------------------------
 SERVICE_ARM = 1
 SERVICE_DISARM = 2
+SERVICE_HANDOFF_ACK = 3
 
 # ---- 上行 -------------------------------------------------------------------
 TELEMETRY_HEADER = b'\xcc\x55'
-TELEMETRY_VERSION = 2
-TELEMETRY_SIZE = 104
-_TELEMETRY_FORMAT = '<BBBBBHI19fIIIIB'
+TELEMETRY_VERSION = 3
+TELEMETRY_SIZE = 112
+_TELEMETRY_FORMAT = '<BBBBBHI19fIIIIIIB'
 
 FLAG_IMU_READY = 1 << 0
 FLAG_IMU_ONLINE = 1 << 1
@@ -72,7 +74,7 @@ def speed_frame(linear_x, angular_z, max_linear=0.20, max_angular=0.45, mode=3):
 
 
 def service_frame(command):
-    if command not in (SERVICE_ARM, SERVICE_DISARM):
+    if command not in (SERVICE_ARM, SERVICE_DISARM, SERVICE_HANDOFF_ACK):
         raise ValueError('unsupported service command')
     return b'\xbb\x55' + bytes([command, command])
 
@@ -82,8 +84,10 @@ def _finite(value):
 
 
 def parse_telemetry(frame):
-    """解析一帧 96 字节遥测；校验失败抛 ValueError。"""
-    if len(frame) != TELEMETRY_SIZE:
+    """解析 v2/v3 遥测；校验失败抛 ValueError。"""
+    version = frame[2] if len(frame) >= 3 else 0
+    expected_size = {2: 104, 3: TELEMETRY_SIZE}.get(version)
+    if len(frame) != expected_size:
         raise ValueError('bad telemetry length')
     if frame[0:2] != TELEMETRY_HEADER:
         raise ValueError('bad telemetry header')
@@ -92,7 +96,7 @@ def parse_telemetry(frame):
         checksum ^= byte
     if checksum != frame[-1]:
         raise ValueError('bad telemetry checksum')
-    values = struct.unpack(_TELEMETRY_FORMAT, frame)
+    values = struct.unpack(_TELEMETRY_FORMAT if version == 3 else '<BBBBBHI19fIIIIB', frame)
     return {
         'version': values[2],
         'flags': values[3],
@@ -118,6 +122,8 @@ def parse_telemetry(frame):
         'rx_frames': values[27],
         'rx_bad': values[28],
         'tx_busy': values[29],
+        'bluetooth_epoch': values[30] if version == 3 else 0,
+        'bluetooth_active': bool(values[31]) if version == 3 else False,
     }
 
 
@@ -139,13 +145,19 @@ class TelemetryStream:
                 break
             if start:
                 del self._buffer[:start]
-            if len(self._buffer) < TELEMETRY_SIZE:
+            if len(self._buffer) < 3:
                 break
-            frame = bytes(self._buffer[:TELEMETRY_SIZE])
+            size = {2: 104, 3: TELEMETRY_SIZE}.get(self._buffer[2])
+            if size is None:
+                del self._buffer[0]
+                continue
+            if len(self._buffer) < size:
+                break
+            frame = bytes(self._buffer[:size])
             try:
                 frames.append(parse_telemetry(frame))
             except ValueError:
                 del self._buffer[:2]
                 continue
-            del self._buffer[:TELEMETRY_SIZE]
+            del self._buffer[:size]
         return frames

@@ -22,11 +22,20 @@ class RobotVisualStartTest(unittest.TestCase):
         stub = self.root/'mamba_stub.py'
         stub.write_text('''#!/usr/bin/python3
 from pathlib import Path
-import signal, sys
+import os, signal, sys, time
 name = Path(sys.argv[-1]).name
-print({'color.sh': 'Astra color ready', 'depth.sh': 'Start device',
+messages = {'color.sh': 'Astra color ready', 'depth.sh': 'Start device',
        'person.sh': 'person detector ready', 'visual.sh': 'visual follow ready',
-       'chassis.sh': 'stub chassis'}[name], flush=True)
+       'nav.sh': 'Managed nodes are active',
+       'ai.sh': 'LargeModelService node Initialization completed\\nasr_node Initialization completed',
+       'decision.sh': 'task coordinator ready\\nvoice decision ready\\nnav decision ready',
+       'chassis.sh': 'stub chassis'}
+if name == 'decision.sh' and os.environ.get('ROBOT_STUB_DELAY_VOICE'):
+    print('task coordinator ready\\nnav decision ready', flush=True)
+    time.sleep(2)
+    print('voice decision ready', flush=True)
+else:
+    print(messages[name], flush=True)
 try:
     while True: signal.pause()
 except KeyboardInterrupt:
@@ -80,6 +89,27 @@ except KeyboardInterrupt:
             result = self.command('start', '--task', 'visual-follow', *extra)
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse((self.root/'state/manifest').exists())
+
+    @unittest.skipUnless(Path('/dev/ydlidar').exists(), 'full preflight requires Pi device links')
+    def test_full_stack_contains_idle_managed_visual_and_no_initial_task(self):
+        result = self.command('start', '--motor', '--vision', 'astra')
+        self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
+        log = (self.root/'logs/latest').resolve()
+        visual = (log/'visual.sh').read_text()
+        self.assertIn('--managed', visual)
+        self.assertNotIn('--auto', visual)
+        self.assertIn('initial_task:=none', (log/'decision.sh').read_text())
+        self.assertIn('--depth-min-m "0.01"', (log/'person.sh').read_text())
+        self.assertEqual({line.split()[0] for line in (self.root/'state/manifest').read_text().splitlines()},
+                         {'nav','color','ai','depth','person','visual','decision'})
+
+    @unittest.skipUnless(Path('/dev/ydlidar').exists(), 'full preflight requires Pi device links')
+    def test_full_ready_waits_for_delayed_voice_subscriber(self):
+        self.env['ROBOT_STUB_DELAY_VOICE'] = '1'
+        result = self.command('start', '--vision', 'astra')
+        self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
+        log = (self.root/'logs/latest').resolve()
+        self.assertIn('voice decision ready', (log/'decision.log').read_text())
 
 
 if __name__ == '__main__':

@@ -85,7 +85,7 @@ class FastStopBridgeTest(unittest.TestCase):
         self.assertEqual(self.bridge.device.frames, [])
 
     def test_one_arrival_sample_sends_zero_to_usb_then_jitter_stays_stopped(self):
-        vision = VisualFollowNode(argparse.Namespace(config='', distance=.05,
+        vision = VisualFollowNode(argparse.Namespace(config='', distance=None,
             execute=True, auto=False, follow=False, http_port=0, http_host='127.0.0.1'))
         try:
             # Connect production callbacks with an in-memory Twist transport.
@@ -94,14 +94,14 @@ class FastStopBridgeTest(unittest.TestCase):
                 self.command(linear, angular)
             vision.publish_velocity = send
             vision.controller.start()
-            for depth in (.15, .069, .18, .03, .1):
+            for depth in (.15, .02, .18, .015, .1):
                 now = time.time()
                 vision.on_detection(String(data=json.dumps(dict(
                     source_stamp=now, depth_source_stamp=now, image_size=[640, 480],
                     persons=[dict(bbox=[260., 80., 120., 300.], conf=.9, depth_m=depth)]))))
             self.assertEqual(struct.unpack('<ff', self.bridge.device.frames[-1][3:11]), (0., 0.))
             self.assertTrue(vision.snapshot['arrived_latched'])
-            self.assertEqual(vision.snapshot['distance_m'], .069)
+            self.assertEqual(vision.snapshot['distance_m'], .02)
             self.assertEqual(self.bridge.remote_command, (0., 0.))
         finally:
             vision.close()

@@ -11,8 +11,10 @@ Astra 深度图像 → 人框内有效深度 → 前进 / 停车
                        原有 chassis_bridge → STM32 USB
 ```
 
-不启动 Nav2、SLAM、雷达、地图定位、导航决策、语音或手部检测。
+使用独立启动命令时不启动 Nav2、SLAM、雷达、地图定位、导航决策、语音或手部检测。
 `robot.sh` 启动和停止仍统一管理这些组件。旧 `--task follow` 保留原来的导航行为。
+全功能待命入口 `bash scripts/start_all.sh` 同时提供这条纯视觉链路，语音“开启跟随模式”
+或“开启靠近模式”调用；启动本身不移动。完整指令见 [场地指令集](FIELD_COMMANDS.md)。
 
 ## 使用
 
@@ -22,7 +24,7 @@ Astra 深度图像 → 人框内有效深度 → 前进 / 停车
 cd ~/2026_robot_base
 
 # 无电机预览：真实相机与检测运行，控制器不发布速度或模式命令
-bash scripts/robot.sh start --task visual-follow --distance 0.05 --restart
+bash scripts/robot.sh start --task visual-follow --distance 0.02 --restart
 ```
 
 网页：`http://192.168.43.14:8879`，IP 变化时替换为树莓派当前地址。
@@ -32,11 +34,11 @@ bash scripts/robot.sh start --task visual-follow --distance 0.05 --restart
 启用电机的两个模式（启动即执行任务）：
 
 ```bash
-# 靠近一次：有效深度 <= 指定距离 + 0.02，停车并结束；再次靠近需重新点击开始
-bash scripts/robot.sh start --task visual-approach --motor --distance 0.05 --restart
+# 靠近一次：有效深度 <= 指定距离，停车并结束；再次靠近需重新点击开始
+bash scripts/robot.sh start --task visual-approach --motor --distance 0.02 --restart
 
 # 持续保持距离：到距离停车，人拉开 0.05 m 后继续；过近时停车，不倒退
-bash scripts/robot.sh start --task visual-follow --motor --distance 0.05 --restart
+bash scripts/robot.sh start --task visual-follow --motor --distance 0.02 --restart
 
 # 停止整栈（包含底盘桥的零速/解除使能）
 bash scripts/robot.sh stop
@@ -50,14 +52,8 @@ bash scripts/robot.sh stop
 
 距离是**深度镜头光学坐标的 Z 值**，不是车头到人的间隙；不使用雷达或地图坐标。
 
-2026-11-07 USB 枚举确认当前设备是 `2bc5:0403 Orbbec Astra Pro`。
-厂商 [Astra 系列规格](https://www.orbbec.com/products/structured-light-camera/astra-series/)
-列出的深度范围是普通型号 **0.6–8 m**，S 型号 **0.4–2 m**。
-**0.05 m 不在当前型号标称测距范围内，软件无法保证在此处获得有效深度。**
-本模式按需求保留 0.05 m 默认值，并把检测器有效深度的软件下限设为 0.01 m，
-避免过去的 `>0.30 m` 过滤规则直接排除 0.05 m。但这只修正软件过滤，
-不能扩展硬件量程。建议当前相机首先使用 `--distance 0.70` 检查实车跟随。
-要验收真实 0.05 m 停车，需要确认相机实测支持该距离或使用支持此近距的深度相机。
+当前默认停车深度 **0.02 m**，检测器有效深度的软件下限仍为 **0.01 m**。
+设置的是相机读数阈值；软件过滤下限不会改变硬件量程，当前读数尚未完成实距校准。
 
 彩色/深度 ROI 目前沿用原检测器的归一化映射，可通过检测器
 `--depth-offset-x/y` 微调，不宣称已完成两路镜头标定。
@@ -70,9 +66,9 @@ bash scripts/robot.sh stop
 - 人框有效且尚未到达时，即使人体深度无效、深度流缺失/过期或与 RGB 不同步，
   都继续按人框居中，并以 0.07 m/s 缓慢接近；曾经测到深度也不改变此行为。
   深度恢复新鲜、同步且有效后，重新按距离调速和判断到达；无效或旧深度不能触发到达。
-- 「靠近一次」停车死区 `approach_deadband_m=0.02`：首次收到有效深度
-  <= 页面停车阈值 + 0.02，立即锁定到达，前进和转向同时归零。
-  例如页面设置 0.05，则深度读数 <= 0.07 就结束，不再在 0.05 附近慢慢挪动。
+- 「靠近一次」默认不额外叠加停车死区，`approach_deadband_m=0`：首次收到有效深度
+  <= 页面停车阈值，立即锁定到达，前进和转向同时归零。
+  默认设置 0.02，则深度读数 <= 0.02 就结束。
   「保持距离跟随」仍直接使用页面阈值，不加该死区。
   检测回调直接发零速，底盘桥收到运动到零速的切换后直接写 USB 零速帧，
   不再等待两层各 50 ms 的周期定时器；后续深度回跳、失效都不会重新开始移动。
@@ -82,8 +78,8 @@ bash scripts/robot.sh stop
 - 没有人框、旧彩色图像或无效检测时停车；深度缺失本身不会触发停车。
 - 首次选择最靠近画面中心的人；之后用人框重叠维持目标。多人歧义时停车。
   这是人框连续性，不能保证身份重识别；失去目标后可重新点击开始选择目标。
-- 保留固件现有 USB 看门狗、蓝牙优先权和故障处理。蓝牙手动 hold 尚未 RELEASE 时，
-  固件仍可能拒绝 USB 控制；本模式不会强行抢占。
+- 保留固件现有 USB 看门狗和故障处理。蓝牙实际遥控时接管并取消旧任务；
+  STOP 或 600 ms 超时后自动结束手动占用，重新下发任务即可，无需 RELEASE。
 
 配置文件：`config/visual_follow.json`。新节点为 `robot_base_decision/visual_follow`。
 `image_yaw_sign` 是这台实车的画面转向极性。2026-11-07 实测：正 ROS 角速度
@@ -114,5 +110,5 @@ python3 -m unittest discover -s robot_ros2_ws/src/robot_base_decision/test \
    -p test_visual_follow_ros.py -v'
 ```
 
-代码/ROS 测试通过不代表实车已达到 0.05 m；停车精度、左右转向、镜头近距量程和
+代码/ROS 测试通过不代表实车已达到 0.02 m；停车精度、左右转向、镜头近距量程和
 真实人框深度关联须用实车确认。

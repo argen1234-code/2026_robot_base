@@ -1,10 +1,16 @@
 ###############---------------------------------------------国内版-----------------------------------------------------#################
 asr:                                    # ASR node parameters / 语音节点参数
   ros__parameters:
-    VAD_MODE: 2                         # VAD sensitivity / vad灵敏度
+    VAD_MODE: 2                         # Balanced: mode 1 hears room noise as speech
     sample_rate: 16000                  # 云端 ASR / VAD 采样率（paraformer-realtime-v2）
     mic_alsa_device: 'plughw:2,0'       # arecord 采集设备（USB Audio，plug 自动重采样到 16k）
     frame_duration_ms:  30              # VAD frame size in ms / vad帧大小单位ms
+    pre_roll_ms: 300                    # Preserve audio before the first VAD-positive frame
+    min_speech_ms: 120                  # Require a sustained onset before recording
+    speech_rms_threshold: 600.0         # Energy floor: ambient noise after AGC-off sits near 180 RMS
+    silence_duration_ms: 750            # End the utterance after 0.75 s of silence
+    asr_timeout_s: 10.0                 # Kill a stalled cloud request; a new wake cancels it
+    wake_reply_audio: False             # Short local tone once the microphone is recording
     use_oline_asr: True                 # 混合方案：云端 Paraformer（不再本地加载 SenseVoice）
     mic_serial_port: "/dev/mic-kws"     # CH340 KWS 模块（udev 别名；雷达是 ttyUSB0，不能共用）
     mic_index: 0                        # Microphone index / 麦克风索引

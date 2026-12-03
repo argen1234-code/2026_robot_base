@@ -15,6 +15,8 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy
 from geometry_msgs.msg import PoseStamped, Twist
 from sensor_msgs.msg import CompressedImage
 from std_msgs.msg import Bool, Int8, String
+from robot_base_msgs.msg import TaskStatus
+from robot_base_msgs.srv import SetTask
 
 from .visual_follow import VisualFollower, validate_config
 
@@ -27,16 +29,24 @@ class VisualFollowNode(Node):
             config['target_distance_m'] = args.distance
         self.controller = VisualFollower(config)
         self.execute = args.execute
+        self.allow_execute = args.execute
+        self.managed = getattr(args, 'managed', False)
+        self.was_controlling = False
+        self.start_epoch = 0
         self.packet, self.received_at, self.image = {}, 0., b''
         self.snapshot, self.commands = {}, queue.Queue()
         self.velocity_pub = self.create_publisher(Twist, '/remote_cmd_vel', 1)
         self.mode_pub = self.create_publisher(Int8, '/robot_mode', 1)
         self.status_pub = self.create_publisher(String, '/visual_follow/status', 1)
+        self.task_status_pub = self.create_publisher(TaskStatus, '/decision/visual_status', 1)
+        self.create_service(SetTask, '/decision/visual_task', self.on_task)
+        self.coordinator = self.create_client(SetTask, '/decision/set_task')
+        self.claim_client = self.create_client(SetTask, '/chassis/claim_motion')
         self.create_subscription(String, '/perception/person_detections', self.on_detection, 1)
         self.create_subscription(CompressedImage, '/perception/person_image/compressed',
             self.on_image, QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
         self.create_subscription(Bool, '/stop_request', self.on_stop, 1)
-        self.create_subscription(PoseStamped, '/goal_pose', self.on_goal, 1)
+        self.create_subscription(PoseStamped, '/goal_pose_safe', self.on_goal, 1)
         self.create_subscription(Int8, '/robot_mode', self.on_mode, 1)
         self.create_timer(.05, self.tick)
         self.http = None
@@ -47,7 +57,7 @@ class VisualFollowNode(Node):
             self.http_thread = threading.Thread(target=self.http.serve_forever, daemon=True)
             self.http_thread.start()
         if args.auto:
-            self.controller.start(args.follow)
+            self.commands.put(('follow' if args.follow else 'start', {}))
         self.get_logger().info(
             f'visual follow ready: execute={self.execute} distance='
             f'{self.controller.cfg["target_distance_m"]:.2f}m http={args.http_port}')
@@ -88,34 +98,105 @@ class VisualFollowNode(Node):
             self.velocity_pub.publish(message)
 
     def halt(self, reason='stopped'):
-        # Discard web starts queued before a global stop/manual override.
+        # Discard queued starts, but preserve a user STOP even if an internal
+        # task-switch stop reaches this node before the next web-command tick.
+        pending_stop = False
         while not self.commands.empty():
             try:
-                self.commands.get_nowait()
+                action, _ = self.commands.get_nowait()
+                pending_stop = pending_stop or action == 'stop'
             except queue.Empty:
                 break
+        if pending_stop:
+            self.commands.put(('stop', {}))
+        self.start_epoch += 1
+        controlled = self.controller.active or self.was_controlling
         self.controller.stop(reason)
-        self.publish_velocity()
+        if controlled:
+            self.publish_velocity()
+        self.was_controlling = False
+
+    def on_task(self, request, response):
+        if request.task in ('stop', 'none', 'cancel'):
+            self.halt()
+            response.success, response.message = True, 'visual task stopped'
+            return response
+        if request.task not in ('visual-follow', 'visual-approach'):
+            response.success, response.message = False, 'unknown visual task'
+            return response
+        try:
+            fields = json.loads(request.params_json or '{}')
+            if not isinstance(fields, dict) or set(fields)-{'target_distance_m'}:
+                raise ValueError('only target_distance_m is supported')
+            config = validate_config(dict(self.controller.cfg, **fields))
+            if request.execute and not self.allow_execute:
+                raise ValueError('visual node is preview only')
+            self.halt()
+            self.execute = request.execute and not request.preview and self.allow_execute
+            self.controller.cfg = config
+            self.controller.start(request.task == 'visual-follow')
+            response.success, response.message = True, request.task+' started'
+        except (ValueError, TypeError) as exc:
+            response.success, response.message = False, str(exc)
+        return response
+
+    def request_start(self, action, fields):
+        if self.managed:
+            client = self.coordinator
+            task = 'visual-follow' if action == 'follow' else 'visual-approach'
+        elif self.allow_execute:
+            client, task = self.claim_client, 'visual'
+        else:
+            self.controller.cfg = validate_config(dict(self.controller.cfg, **fields))
+            self.controller.start(action == 'follow')
+            return
+        if not client.service_is_ready():
+            self.halt('motion_service_unavailable')
+            return
+        request = SetTask.Request()
+        request.task, request.params_json = task, json.dumps(fields)
+        request.execute, request.preview = self.allow_execute, not self.allow_execute
+        epoch = self.start_epoch
+        future = client.call_async(request)
+        def done(future):
+            if self.start_epoch != epoch:
+                return
+            try:
+                response = future.result()
+                if not response.success:
+                    self.halt('motion_claim_rejected')
+                elif not self.managed:
+                    self.execute = self.allow_execute
+                    self.controller.cfg = validate_config(dict(self.controller.cfg, **fields))
+                    self.controller.start(action == 'follow')
+            except Exception:
+                self.halt('motion_claim_rejected')
+        future.add_done_callback(done)
 
     def tick(self):
         while not self.commands.empty():
             action, fields = self.commands.get_nowait()
             if action == 'stop':
-                self.controller.stop()
+                self.halt()
+                if self.managed and self.coordinator.service_is_ready():
+                    request = SetTask.Request()
+                    request.task, request.params_json = 'stop', '{}'
+                    self.coordinator.call_async(request)
             else:
-                self.publish_velocity()
-                self.controller.cfg = validate_config(dict(self.controller.cfg, **fields))
-                self.controller.start(follow=(action == 'follow'))
+                self.halt()
+                self.request_start(action, fields)
         self.update_control()
 
     def update_control(self):
+        was_active = self.controller.active
         result = self.controller.step(self.packet, time.monotonic()-self.received_at, time.time())
-        if self.execute:
+        if self.execute and (was_active or self.was_controlling):
             # Mode 2 is the existing direct USB velocity path. Never use the
             # navigation velocity topic or person_nav centering overlay.
             if self.controller.active:
                 self.mode_pub.publish(Int8(data=2))
             self.publish_velocity(result['linear_mps'], result['angular_rps'])
+        self.was_controlling = self.controller.active
         result.update(execute=self.execute, mode='visual', timestamp=time.time(),
                       distance_reference='camera_depth_optical_z',
                       output_linear_mps=result['linear_mps'] if self.execute else 0.,
@@ -126,6 +207,12 @@ class VisualFollowNode(Node):
                       persons=self.packet.get('persons', []))
         self.snapshot = result
         self.status_pub.publish(String(data=json.dumps(result, allow_nan=False)))
+        status = TaskStatus()
+        status.stamp = self.get_clock().now().to_msg()
+        status.owner = 'visual'
+        status.task = 'visual-follow' if self.controller.follow else 'visual-approach'
+        status.state, status.detail = result['state'], 'RGB/depth direct control'
+        self.task_status_pub.publish(status)
 
     def close(self):
         self.halt()
@@ -189,6 +276,7 @@ def main():
     parser.add_argument('--execute', action='store_true')
     parser.add_argument('--auto', action='store_true')
     parser.add_argument('--follow', action='store_true')
+    parser.add_argument('--managed', action='store_true', help='route web starts through task coordinator')
     parser.add_argument('--http-host', default='0.0.0.0')
     parser.add_argument('--http-port', type=int, default=8879)
     args, ros_args = parser.parse_known_args()

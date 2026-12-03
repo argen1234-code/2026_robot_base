@@ -4,10 +4,10 @@
  * 下行（Pi -> MCU）
  *   AA 55 | mode u8 | vx f32 | wz f32 | xor         12 字节，现有速度帧
  *   BB 55 | cmd u8  | xor                           4 字节，服务帧
- *          cmd: 1 = ARM（准备+使能双电机），2 = DISARM/STOP
+ *          cmd: 1 = ARM，2 = DISARM/STOP，3 = HANDOFF_ACK（新任务自动发送）
  *
  * 上行（MCU -> Pi），50 Hz
- *   CC 55 | ver=1 | flags | mode | seq u16 | tick_ms u32
+ *   CC 55 | ver=3 | flags | mode | seq u16 | tick_ms u32
  *         | cmd_vx f32 | cmd_vz f32
  *         | left_speed f32 | right_speed f32
  *         | left_target f32 | right_target f32
@@ -17,7 +17,8 @@
  *         | acc_x f32 | acc_y f32 | acc_z f32
  *         | req_left f32 | req_right f32   ← 下行换算出的轮速（dry-run）
  *         | last_result u32 | rx_frames u32 | rx_bad u32 | tx_busy u32
- *         | xor                                      104 字节
+ *         | bluetooth_epoch u32 | bluetooth_active u32
+ *         | xor                                      112 字节
  *
  * 坐标系约定（与 chassis_protocol.py 一致）：
  *   下行 vx < 0 表示前进；wz < 0 表示左转（ROS +Z 逆时针）。
@@ -37,11 +38,11 @@
 #define APP_USB_DOWN_SERVICE   0xBBU
 #define APP_USB_UP_TELEMETRY   0xCCU
 #define APP_USB_MAGIC          0x55U
-#define APP_USB_TELEMETRY_VER  2U
-#define APP_USB_TELEMETRY_SIZE 104U
+#define APP_USB_TELEMETRY_VER  3U
+#define APP_USB_TELEMETRY_SIZE 112U
 
 /* ---- 服务帧命令 ----------------------------------------------------------- */
-enum { APP_USB_CMD_ARM = 1, APP_USB_CMD_DISARM = 2 };
+enum { APP_USB_CMD_ARM = 1, APP_USB_CMD_DISARM = 2, APP_USB_CMD_HANDOFF_ACK = 3 };
 
 /* ---- 上行 flags ----------------------------------------------------------- */
 #define APP_USB_FLAG_IMU_READY   (1U << 0)

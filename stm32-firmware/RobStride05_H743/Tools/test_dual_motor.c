@@ -13,8 +13,10 @@ MockSCB mock_scb;
 USBD_HandleTypeDef hUsbDeviceFS;
 static uint8_t cdc_ring[8192];static uint32_t cdc_head,cdc_tail,cdc_overflow;
 static uint32_t cdc_tx_frames;
+static uint8_t cdc_last_tx[APP_USB_TELEMETRY_SIZE];
+static uint16_t cdc_last_len;
 uint8_t CDC_Transmit_FS(uint8_t *buf,uint16_t len)
-{(void)buf;(void)len;cdc_tx_frames++;return USBD_OK;}
+{assert(len<=sizeof(cdc_last_tx));memcpy(cdc_last_tx,buf,len);cdc_last_len=len;cdc_tx_frames++;return USBD_OK;}
 uint16_t CDC_ReadRxData(uint8_t *buf,uint16_t max)
 {
  uint16_t n=0;
@@ -467,135 +469,80 @@ static void usb_arm(void){usb_service_cmd(APP_USB_CMD_ARM);}
 static void usb_disarm(void){usb_service_cmd(APP_USB_CMD_DISARM);}
 static void usb_priority_checks(void)
 {
- uint32_t before;
+ uint32_t epoch,before,value,i;uint8_t checksum;
  hUsbDeviceFS.dev_state=USBD_STATE_CONFIGURED;
  hUsbDeviceFS.pClassData=(void *)1;
  cdc_head=cdc_tail=cdc_overflow=0;
-
- /* Recover from the prior Bluetooth fault test and establish Bluetooth. */
  bt_send("@ARM\r\n");run_ms(1800);
- assert(g_bt_debug.armed && AppBluetooth_OwnsMotors());
- bt_send("@RELEASE\r\n");run_ms(100);
- assert(!AppBluetooth_BlocksUsb() && !AppBluetooth_OwnsMotors());
- assert(!AppUsb_OwnsMotors());
-
- /* ROS/USB connects, arms and moves. */
- usb_arm();run_ms(1800);
- if(!(AppUsb_OwnsMotors() && g_usb_debug.armed &&
-      g_usb_debug.last_result==RESULT_OK))
-  fprintf(stderr,"USB ARM failed: own=%lu armed=%lu phase=%lu result=%lu btblocks=%lu btarmed=%lu drive=%lu chassis=%lu motors=%lu/%lu jobs=%lu/%lu\n",
-   (unsigned long)AppUsb_OwnsMotors(),(unsigned long)g_usb_debug.armed,
-   (unsigned long)g_usb_debug.arm_phase,(unsigned long)g_usb_debug.last_result,
-   (unsigned long)AppBluetooth_BlocksUsb(),(unsigned long)g_bt_debug.armed,
-   (unsigned long)g_debug.drive.active,(unsigned long)AppChassis_Active(),
-   (unsigned long)g_debug.motor.state,(unsigned long)g_debug.motor2.state,
-   (unsigned long)g_debug.motor.job_command,(unsigned long)g_debug.motor2.job_command);
- assert(AppUsb_OwnsMotors() && g_usb_debug.armed &&
-        g_usb_debug.last_result==RESULT_OK);
- usb_velocity(-0.1f,0.0f);
- assert(g_debug.motor.target_rad_s>2.0f && g_debug.motor2.target_rad_s<-2.0f);
-
- /* Bluetooth ARM takes over an already-armed/moving USB session at zero. */
- bt_send("@ARM\r\n");run_ms(1400);
- assert(g_bt_debug.armed && !AppUsb_OwnsMotors());
- assert(!g_debug.motor.target_rad_s && !g_debug.motor2.target_rad_s);
- assert(g_usb_debug.armed==0U && g_usb_debug.arm_phase==0U);
+ assert(g_bt_debug.armed && !AppBluetooth_OwnsMotors());
+ usb_service_cmd(APP_USB_CMD_HANDOFF_ACK);
+ assert(!AppBluetooth_BlocksUsb());
+ usb_arm();run_ms(1800);usb_velocity(-0.04f,0.0f);
+ assert(g_usb_debug.armed && g_debug.motor.target_rad_s>0.5f);
+ epoch=AppBluetooth_HandoffEpoch();
+ /* Connecting, querying and authorizing are not a manual direction. */
+ bt_send("@PING\r\n");bt_send("@STATUS\r\n");bt_send("@ARM\r\n");
+ assert(AppUsb_OwnsMotors() && !AppBluetooth_OwnsMotors());
+ assert(AppBluetooth_HandoffEpoch()==epoch && g_debug.motor.target_rad_s>0.5f);
+ /* An idle UART error revokes handset authorization without touching USB. */
+ bt_errors++;run_ms(20);
+ assert(AppUsb_OwnsMotors() && g_debug.motor.target_rad_s>0.5f);
+ bt_send("@ARM\r\n");
+ bt_send("@SPEED=2\r\n");bt_send("@F\r\n");
+ assert(AppBluetooth_ManualActive() && AppBluetooth_HandoffEpoch()==epoch+1);
+ assert(cdc_last_len==112 && cdc_last_tx[2]==3);
+ memcpy(&value,cdc_last_tx+103,4);assert(value==epoch+1);
+ memcpy(&value,cdc_last_tx+107,4);assert(value==1);
+ checksum=0;for(i=2;i<111;i++)checksum^=cdc_last_tx[i];
+ assert(checksum==cdc_last_tx[111]);
+ assert(!AppUsb_OwnsMotors() && g_debug.motor.target_rad_s==2.0f);
  before=cdc_tx_frames;
- usb_velocity(-0.1f,0.0f);usb_velocity(0.0f,0.0f);
- usb_arm();usb_disarm();run_ms(160);
- assert(g_bt_debug.armed && !AppUsb_OwnsMotors());
+ usb_velocity(-0.04f,0.0f);usb_arm();usb_disarm();
+ usb_service_cmd(APP_USB_CMD_HANDOFF_ACK);
+ assert(g_usb_debug.last_result==RESULT_BUSY && AppBluetooth_ManualActive());
+ assert(g_debug.motor.target_rad_s==2.0f && cdc_tx_frames>before);
+ /* Button-up automatically ends manual priority, but stale autonomous
+  * frames cannot resume until the host cancels old work and accepts NEW work. */
+ bt_send("@S\r\n");
+ assert(!AppBluetooth_ManualActive() && !g_bt_debug.moving);
  assert(!g_debug.motor.target_rad_s && !g_debug.motor2.target_rad_s);
- assert(g_usb_debug.last_result==RESULT_BUSY);
- assert(cdc_tx_frames>before); /* telemetry keeps flowing while blocked */
-
- /* Cancellation on the very first ARM (before STOP) retains manual hold. */
- AppBluetooth_Cancel();
- usb_arm();usb_velocity(-0.1f,0.0f);
- assert(AppBluetooth_BlocksUsb() && !AppUsb_OwnsMotors());
- assert(!g_debug.motor.target_rad_s && !g_debug.motor2.target_rad_s);
- bt_send("@ARM\r\n");assert(g_bt_debug.armed);
-
- /* Bluetooth STOP blocks the ROS bridge, even when Bluetooth later times out. */
- bt_send("@SPEED=2\r\n");bt_send("@F\r\n");
- assert(g_debug.motor.target_rad_s==2.0f && g_debug.motor2.target_rad_s==-2.0f);
- usb_velocity(-0.1f,0.0f);usb_velocity(0.0f,0.0f);usb_arm();usb_disarm();
- assert(g_bt_debug.armed && g_debug.motor.target_rad_s==2.0f &&
-        g_debug.motor2.target_rad_s==-2.0f);
- bt_send("@S\r\n");run_ms(40);
- assert(g_bt_debug.armed && g_debug.motor.target_rad_s==0.0f &&
-        g_debug.motor2.target_rad_s==0.0f);
- usb_velocity(-0.1f,0.0f);usb_arm();usb_disarm();run_ms(80);
- assert(g_bt_debug.armed && !g_debug.motor.target_rad_s &&
-        !g_debug.motor2.target_rad_s);
-
- /* 600 ms moving lease expires -> zero target, still armed + held. */
- bt_send("@F\r\n");assert(g_debug.motor.target_rad_s==2.0f);
- run_ms(700);
- assert(g_bt_debug.armed && !g_bt_debug.moving && g_bt_debug.timeouts>=1);
- assert(!g_debug.motor.target_rad_s && !g_debug.motor2.target_rad_s);
- usb_arm();usb_velocity(-0.1f,0.0f);run_ms(80);
- assert(!AppUsb_OwnsMotors() && g_usb_debug.last_result==RESULT_BUSY);
- assert(!g_debug.motor.target_rad_s && !g_debug.motor2.target_rad_s);
-
- /* Explicit RELEASE clears the hold; USB needs a new ARM and a NEW velocity. */
- bt_send("@RELEASE\r\n");run_ms(100);
- assert(!AppBluetooth_BlocksUsb());
- usb_velocity(-0.1f,0.0f); /* stale frame while disarmed: must not move */
- assert(!g_debug.motor.target_rad_s && !g_debug.motor2.target_rad_s);
+ usb_arm();usb_velocity(-0.04f,0.0f);
+ assert(!AppUsb_OwnsMotors() && AppBluetooth_BlocksUsb());
+ usb_service_cmd(APP_USB_CMD_HANDOFF_ACK);
  usb_arm();run_ms(1800);
- assert(AppUsb_OwnsMotors() && g_usb_debug.last_result==RESULT_OK);
- run_ms(100);
+ assert(g_usb_debug.armed && !AppBluetooth_BlocksUsb());
  assert(!g_debug.motor.target_rad_s && !g_debug.motor2.target_rad_s);
- usb_velocity(-0.1f,0.0f);
- assert(g_debug.motor.target_rad_s>2.0f && g_debug.motor2.target_rad_s<-2.0f);
-
- /* Global stop clears USB ownership but must not erase a Bluetooth hold. */
- bt_send("@S\r\n");run_ms(40); /* Bluetooth not armed: latch hold + cancel USB */
- assert(!AppUsb_OwnsMotors() && !AppBluetooth_OwnsMotors());
- usb_velocity(-0.1f,0.0f);run_ms(100); /* ROS must not re-apply its old speed */
- assert(!AppUsb_OwnsMotors() && !g_debug.motor.target_rad_s &&
-        !g_debug.motor2.target_rad_s);
- g_debug.stop_all_seq+=2U;run_ms(100);
- assert(!AppUsb_OwnsMotors() && !AppBluetooth_OwnsMotors());
- usb_arm();run_ms(40);assert(g_usb_debug.last_result==RESULT_BUSY);
- bt_send("@RELEASE\r\n");run_ms(100);
-
- /* A motor/CAN fault during Bluetooth ownership stops and holds. */
- bt_send("@ARM\r\n");run_ms(1800);assert(g_bt_debug.armed);
- bt_send("@SPEED=2\r\n");bt_send("@F\r\n");
- motors[1].fb.fault=1U;run_ms(100);
- assert(!g_bt_debug.armed && !g_debug.motor.target_rad_s &&
-        !g_debug.motor2.target_rad_s);
- usb_arm();run_ms(40);assert(g_usb_debug.last_result==RESULT_BUSY);
- motors[1].fb.fault=0U;bt_send("@RELEASE\r\n");run_ms(100);
-
- /* Bluetooth takeover while USB is still in its multi-step ARM transaction.
-  * Force stale identity so USB remains in arm_phase deterministically. */
- motors[0].fb.identity_ms=tick-2000U;motors[1].fb.identity_ms=tick-2000U;
- usb_arm();
- assert(AppUsb_OwnsMotors() && g_usb_debug.arm_phase && !g_usb_debug.armed);
- bt_send("@ARM\r\n");run_ms(2600);
- assert(g_bt_debug.armed && !AppUsb_OwnsMotors());
- assert(g_usb_debug.arm_phase==0U && g_usb_debug.armed==0U);
+ usb_velocity(-0.04f,0.0f);assert(g_debug.motor.target_rad_s>0.5f);
+ /* A new direction seamlessly preempts USB without another Bluetooth ARM. */
+ epoch=AppBluetooth_HandoffEpoch();
+ bt_send("@L\r\n");
+ assert(g_bt_debug.moving && AppBluetooth_HandoffEpoch()==epoch+1);
+ assert(g_debug.motor.target_rad_s==2.0f && g_debug.motor2.target_rad_s==2.0f);
+ run_ms(700);
+ assert(g_bt_debug.armed && !g_bt_debug.moving && !AppBluetooth_ManualActive());
  assert(!g_debug.motor.target_rad_s && !g_debug.motor2.target_rad_s);
-
- /* DISARM keeps the manual hold (only RELEASE clears it). */
- bt_send("@!\r\n");run_ms(100);
- assert(!AppBluetooth_OwnsMotors() && !g_debug.motor.target_rad_s &&
-        !g_debug.motor2.target_rad_s);
- usb_arm();usb_velocity(-0.1f,0.0f);run_ms(80);
- assert(!AppUsb_OwnsMotors() && g_usb_debug.last_result==RESULT_BUSY);
+ usb_arm();usb_velocity(-0.04f,0.0f);
+ assert(!AppUsb_OwnsMotors());
+ usb_service_cmd(APP_USB_CMD_HANDOFF_ACK);usb_arm();run_ms(1800);
+ usb_velocity(-0.04f,0.0f);assert(g_debug.motor.target_rad_s>0.5f);
+ /* Short STOP while USB owns motion is recorded even if the host only sees
+  * its later inactive telemetry. No RELEASE command is required. */
+ epoch=AppBluetooth_HandoffEpoch();bt_send("@S\r\n");
+ assert(!AppBluetooth_ManualActive() && AppBluetooth_HandoffEpoch()==epoch+1);
+ assert(!AppUsb_OwnsMotors() && !g_debug.motor.target_rad_s);
+ usb_service_cmd(APP_USB_CMD_HANDOFF_ACK);usb_arm();run_ms(1800);
+ usb_velocity(-0.04f,0.0f);assert(g_debug.motor.target_rad_s>0.5f);
+ bt_send("@F\r\n");bt_send("@!\r\n");run_ms(100);
+ assert(!g_bt_debug.armed && !AppBluetooth_ManualActive());
  assert(!g_debug.motor.target_rad_s && !g_debug.motor2.target_rad_s);
- bt_send("@RELEASE\r\n");run_ms(100);
- assert(!AppBluetooth_BlocksUsb());
- bt_send("@ARM\r\n");run_ms(1800);assert(g_bt_debug.armed);
-
- /* Global emergency stop is still the highest priority. */
- bt_send("@F\r\n");assert(g_debug.motor.target_rad_s==2.0f);
+ usb_service_cmd(APP_USB_CMD_HANDOFF_ACK);usb_arm();run_ms(1800);
+ usb_velocity(-0.04f,0.0f);assert(g_debug.motor.target_rad_s>0.5f);
+ /* Stop/fault still revoke active manual movement, never reapply stale USB. */
+ bt_send("@ARM\r\n");bt_send("@F\r\n");
  g_debug.stop_all_seq+=2U;run_ms(100);
  assert(!g_bt_debug.armed && !AppUsb_OwnsMotors());
  assert(!g_debug.motor.target_rad_s && !g_debug.motor2.target_rad_s);
- printf("PASS bluetooth priority: USB moving takeover at zero, blocked USB velocity/ARM/DISARM, STOP hold, 600ms timeout hold, explicit RELEASE, global stop preserving hold, motor fault\n");
+ printf("PASS Bluetooth lease: idle ARM leaves USB running, direction takeover, epoch survives short STOP, USB blocked until new-task ACK, auto release on STOP/600ms, seamless re-takeover, DISARM/global stop\n");
 }
 static void bluetooth_switch_checks(void)
 {
@@ -616,7 +563,7 @@ static void bluetooth_switch_checks(void)
                           g_debug.motor2.target_rad_s==-2.0f);
  assert(g_bt_debug.rejected==rejected);
 
- /* Expiry stops at zero, keeps armed/hold, notifies once, and never ERR9. */
+ /* Expiry stops at zero, keeps handset authorization, notifies once. */
  timeouts=g_bt_debug.timeouts;rejected=g_bt_debug.rejected;outlen=bt_output_len;
  run_ms(700);
  assert(g_bt_debug.armed && !g_bt_debug.moving);

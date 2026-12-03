@@ -66,6 +66,7 @@ def generate_launch_description():
                 'enabled': ParameterValue(LaunchConfiguration('motor_enable'),
                                           value_type=bool),
                 'command_timeout': 0.25, 'max_linear': 0.24, 'max_angular': 0.55,
+                'require_task_claim': True,
             }]),
         Node(
             package='robot_base_bringup', executable='wechat_bridge.py',
